@@ -34,7 +34,7 @@ async function sign(
     key?: KeyPair;
     iss?: string;
     aud?: string | string[];
-    exp?: number;
+    exp?: number | null;
     nbf?: number;
     iat?: number;
   } = {},
@@ -44,8 +44,8 @@ async function sign(
     .setIssuer(o.iss ?? TEAM)
     .setAudience(o.aud ?? [AUD])
     .setSubject("11111111-2222-3333-4444-555555555555")
-    .setIssuedAt(o.iat ?? NOW - 60)
-    .setExpirationTime(o.exp ?? NOW + 3600);
+    .setIssuedAt(o.iat ?? NOW - 60);
+  if (o.exp !== null) jwt.setExpirationTime(o.exp ?? NOW + 3600);
   if (o.nbf !== undefined) jwt.setNotBefore(o.nbf);
   return jwt.sign((o.key ?? good).privateKey);
 }
@@ -138,6 +138,10 @@ describe("verifyAccessJwt 失敗", () => {
     expect(await reasonOf(verifyAccessJwt(await sign(google, { aud: "x" }), cfg(), opts()))).toBe(
       "invalid",
     );
+  });
+  it("署名が正しくても exp 欠落 → invalid", async () => {
+    const t = await sign(google, { exp: null });
+    expect(await reasonOf(verifyAccessJwt(t, cfg(), opts()))).toBe("invalid");
   });
   it("期限切れ → expired", async () => {
     const t = await sign(google, { exp: NOW - 3600 });
