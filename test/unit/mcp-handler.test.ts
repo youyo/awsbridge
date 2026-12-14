@@ -79,6 +79,7 @@ type Call = { url: string; init: RequestInit | undefined; request?: Request };
 function makeDeps(
   stsResponse: () => Response = () => new Response(creds()),
   profiles: unknown = PROFILES,
+  maxPostBytes?: number,
 ) {
   const calls: Call[] = [];
   const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -94,6 +95,7 @@ function makeDeps(
     return new Response("unexpected", { status: 599 });
   }) as unknown as typeof fetch;
   const handler = createHandler({
+    ...(maxPostBytes !== undefined ? { maxPostBytes } : {}),
     fetch: fakeFetch,
     getKey: accessJwks,
     cache: createCredentialCache(),
@@ -867,5 +869,64 @@ describe("/mcp の CSRF 対策（Origin 検査と Content-Type 制限）", () =>
       const res = await handler(await mcpRequest("/mcp", { method, body: null }), makeEnv());
       expect(res.status).toBe(200);
     }
+  });
+});
+
+describe("/mcp POST 本文の上限", () => {
+  it("上限ちょうどの UTF-8（文字の途中で分割）を中継する", async () => {
+    const { handler, calls } = makeDeps(undefined, PROFILES, 5);
+    const data = new TextEncoder().encode('"あ"');
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(data.slice(0, 2));
+        c.enqueue(data.slice(2));
+        c.close();
+      },
+    });
+    const req = await mcpRequest("/mcp", { body, duplex: "half" } as RequestInit);
+    expect((await handler(req, makeEnv())).status).toBe(200);
+    expect(await mcpCalls(calls)[0]?.request?.text()).toBe('"あ"');
+  });
+
+  it("32 MiB を超える申告は認証後・読み取り前に拒否する", async () => {
+    const { handler, calls } = makeDeps();
+    const init = { headers: { "content-length": "33554433" } };
+    const req = await mcpRequest("/mcp", init);
+    if (!req.body) throw new Error("missing fixture body");
+    const read = vi.spyOn(req.body, "getReader");
+    expect((await handler(await mcpRequest("/mcp", init, null), makeEnv())).status).toBe(401);
+    expect((await handler(req, makeEnv())).status).toBe(413);
+    expect(read).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([{}, { "content-length": "1" }])("実測で1バイト超過 → 413 (%j)", async (headers) => {
+    const { handler, calls } = makeDeps(undefined, PROFILES, 4);
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('"あ'));
+        c.enqueue(new TextEncoder().encode('"'));
+      },
+      cancel,
+    });
+    const req = await mcpRequest("/mcp", { body, headers, duplex: "half" } as RequestInit);
+    expect((await handler(req, makeEnv())).status).toBe(413);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("読み取り失敗の詳細は返さず中継しない", async () => {
+    const { handler, calls } = makeDeps();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.error(new Error("private detail"));
+      },
+    });
+    const req = await mcpRequest("/mcp", { body, duplex: "half" } as RequestInit);
+    const res = await handler(req, makeEnv());
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "body_read_failed" });
+    expect(calls).toHaveLength(0);
   });
 });
