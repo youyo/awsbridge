@@ -14,6 +14,8 @@ Predecessor: [youyo/aws-mcp-gateway](https://github.com/youyo/aws-mcp-gateway)
 
 awsbridge is an MCP relay (`src/index.ts`, [`wrangler.jsonc`](wrangler.jsonc)). It converts the identity of the user into per-user temporary AWS credentials (STS), signs requests with SigV4, and relays them to the AWS MCP Server. It is designed to sit behind a Cloudflare MCP Portal. The `aws_profile` argument switches between AWS accounts.
 
+There is also a separate entrance (`/t/<team>/mcp`) that grants permissions to users by team. It has not been verified against real AWS or Cloudflare ([Team mode](#team-mode-tteammcp-not-verified-against-real-services)). Unless you set it up, this entrance does not exist.
+
 Each target account gets two MCP roles: the read-only `FederatedAwsBridgeMcpViewer` and the debug `FederatedAwsBridgeMcpDebugger` (see "AWS side (per target account)").
 
 ## Retiring console login and cleaning up
@@ -500,6 +502,213 @@ You can switch between multiple AWS accounts with the `aws_profile` argument of 
 
 A downstream repository does not edit the upstream `wrangler.jsonc`; its own `wrangler.<name>.jsonc` points `alias` at its own JSON (for example `deploy/profiles.json`) (see "Operating in a downstream repository"). For details, see the section on multi-account (aws_profile) in `docs/specs/architecture.md`.
 
+### Team mode (`/t/<team>/mcp`; not verified against real services)
+
+> **Team mode has not been verified against real AWS or Cloudflare.** What has been checked is local tests (against mock implementations) and the static checks. Before you use it in production, confirm in a dev account with a dev Worker that assuming the roles, refusals, and the stop switches behave as expected. The `未確認:` comments in the code and the `UNVERIFIED` comments in the template mark the places that rely on behaviour of the real services.
+
+The operating procedures (adding and removing teams and members, usages, stopping) are also written as a skill for agents in [`skills/awsbridge-teams/SKILL.md`](skills/awsbridge-teams/SKILL.md) (in a downstream repository, point `.claude/skills/awsbridge-teams` at it).
+
+Team mode creates short-lived AWS credentials in three steps from the Cloudflare Access identity and the **team**, and relays to AWS MCP. The existing email mode (`/mcp`) does not change. While the Worker's `main` stays `src/index.ts` ([`wrangler.jsonc`](wrangler.jsonc)), the team entrance does not exist.
+
+| | Email mode | Team mode |
+|---|---|---|
+| Entrance | `/mcp` | `/t/<team>/mcp` (`<team>` is `^[a-z0-9-]{1,16}$`) |
+| Worker entry file | `src/index.ts` | `src/index-team.ts` (everything outside `/t/` is handled as in `src/index.ts`) |
+| Issuer AWS trusts | the Worker itself | Cloudflare (`https://oidc.cloudflare.com/accounts/<Cloudflare account ID>`) |
+| AWS template | [`infra/aws/awsbridge.yaml`](infra/aws/awsbridge.yaml) | [`infra/aws/awsbridge-team.yaml`](infra/aws/awsbridge-team.yaml) (a separate stack) |
+| Who can use it | `AllowedSubjects` in IAM | the email list of the Access policy of each team |
+| `aws_profile` | a name in the list (`config/profiles.json`) | `<account alias>_<usage>` |
+
+```
+MCP client ─▶ MCP Portal ─▶ Access (one application per team, path /t/<team>)
+  ─▶ Worker: check the Access JWT against the team's AUD ─▶ check membership (every request)
+       ─▶ 1. relay role           AssumeRoleWithWebIdentity (the Worker's token, signed by Cloudflare)
+       ─▶ 2. team role            AssumeRole (SourceIdentity = email, session tag awsbridge_team)
+       ─▶ 3. credentials scoped to the usage   sts:GetScopedCredentials
+  ─▶ SigV4 with the credentials of step 3 ─▶ AWS MCP Server
+```
+
+- The user's credentials (2 and 3) and the relay role's credentials (1) live only in the Worker's memory and are never handed to the client.
+- **On the issuer host (the host of `ISSUER`), the team entrance answers 403.** The issuer host is open outside Access so that STS can read it. `ISSUER` must be a different host from the one MCP clients connect to. A setup where a single workers.dev host is both issuer and connection host cannot use team mode. If `ISSUER` is missing or unreadable, the answer is 500.
+
+#### aws_profile and usages
+
+- The form is `<account alias>_<usage>` (for example `prod-app_readonly`, `prod-app_athena-query`). The alias and the usage are each up to 24 characters of `[a-z0-9-]`.
+- If omitted, the team's `default` (always a `_readonly`) is used. An invalid or ungranted name is refused for every tool; it never falls back to the default. `list_aws_profiles` returns the list (without account IDs or ARNs).
+- `readonly` is fixed and uses the read-only team role (`ReadOnlyAccess`). Other usages are defined in `config/teams/profiles/<usage>.json` and narrow the credentials of the power user role (`PowerUserAccess`) with a session policy of that usage. The five samples are in [`config/teams.example/profiles/`](config/teams.example/profiles/).
+- Both roles carry the explicit Denies of the template (calls that do not go through AWS MCP, changes to awsbridge's own IAM and stacks, role chaining, creating identities, reading and writing secrets, irreversible purchases, destroying KMS keys, and so on). The Denies are a floor, not a boundary. A power user can still reach the permissions of existing roles through compute it can change.
+- Flow control is per account alias (default: 5 requests per second, 40 concurrent, 30 per team, 10 per user; change with `limits` in `accounts.json`). Above it, the answer is 429 with `Retry-After`. `/mcp` does not pass through it. If you use the same account in both modes, the total gets closer to the limit of AWS MCP.
+
+#### Worker configuration (downstream repository)
+
+One Worker can serve both `/mcp` and `/t/<team>/mcp`. Write the downstream `wrangler.<name>.jsonc` like this (the upstream sample is [`wrangler.team.jsonc`](wrangler.team.jsonc)).
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "awsbridge-mcp",
+  "main": "src/index-team.ts",
+  "compatibility_date": "2026-07-21",
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "awsbridge-mcp.example.com", "custom_domain": true },
+    { "pattern": "awsbridge-oidc-mcp.example.com", "custom_domain": true }
+  ],
+  "alias": {
+    "awsbridge:profiles": "./deploy/profiles.json",
+    "awsbridge:teams": "./config/teams.generated.json"
+  },
+  "migrations": [{ "tag": "teams-v1", "new_sqlite_classes": ["TeamMembership", "AccountLimit"] }],
+  "oidc_tokens": [
+    { "binding": "RELAY_TOKEN_READONLY", "audience": "awsbridge-relay-readonly", "alg": "ES256" },
+    { "binding": "RELAY_TOKEN_POWERUSER", "audience": "awsbridge-relay-poweruser", "alg": "ES256" }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "TEAM_MEMBERSHIP", "class_name": "TeamMembership" },
+      { "name": "ACCOUNT_LIMIT", "class_name": "AccountLimit" }
+    ]
+  }
+}
+```
+
+- Without `enable_request_signal`, a flow-control slot stays taken until its lease expires (300 seconds) after the client disconnects. Even with it, the same happens when the disconnect cannot be detected (not verified against the real services).
+- `oidc_tokens` and `durable_objects` are **not inherited** by named environments (`env.<name>`). If you use environments, write them in each one. `alias` goes at the top level.
+- **While no team has a power user usage, do not write `RELAY_TOKEN_POWERUSER`.** `teams:check` FAILs on an extra binding. Add it when you grant one.
+- A Worker that does not use `/mcp` can point `awsbridge:profiles` at a JSON file containing `{}`.
+- If the same Worker also serves `/mcp`, its secrets (`mise run secrets`) are still needed.
+- **Deploy a Worker of this form with `mise run teams:deploy`.** `mise run deploy:worker` neither builds nor checks the team settings.
+- **Always say which configuration file to use in the mise settings of the downstream repository.** Without it, `teams:check` and `teams:deploy` use the upstream sample `wrangler.team.jsonc`. In the form above, without named environments, set `AWSBRIDGE_WRANGLER_ENV` to an empty string (unset means `dev`). `AWSBRIDGE_ISSUER` is the URL of the issuer host.
+  ```toml
+  [env]
+  AWSBRIDGE_WRANGLER_CONFIG = "wrangler.awsbridge-mcp.jsonc"
+  AWSBRIDGE_WRANGLER_ENV = ""
+  AWSBRIDGE_ISSUER = "https://awsbridge-oidc-mcp.example.com"
+  ```
+
+#### Settings files
+
+Put them in `config/teams/` of the downstream repository. Start by copying [`config/teams.example/`](config/teams.example/). The upstream `.gitignore` excludes `config/teams/`, so to version them in a private downstream repository add them with `git add -f config/teams`.
+
+| File | Contents |
+|---|---|
+| `teams.json` | for each team: the Access mapping (`accountId`, `appId`, `aud`, `policyId`), `default`, `grants` (account alias → list of usages), and retired team IDs (`retiredTeamIds`). No member emails (the Access policy is the source of truth) |
+| `accounts.json` | for each account alias: `accountId`, `accountRole` (only `member` may have power user), `enablePowerUser`, `targetRegion`, `limits`, and the values put into usages (`values`) |
+| `relay.json` | values common to all accounts: the Cloudflare account ID, the Worker ID, the aud values, the role path and names, the allowed `SourceIdentity` patterns. Keep them equal to the template parameters |
+| `profiles/<usage>.json` | the definition of a usage (`description`, `durationSeconds` (1 to 600), `flags`, `accountValues`, `policy`) |
+| `params/<alias>.json` | the template parameters for each account (the `--parameters file://` form of `aws cloudformation`) |
+
+`mise run teams:build` validates them and writes `config/teams.generated.json` (gitignored), which the Worker bundles.
+
+#### Order of introduction
+
+The template needs the Worker ID, so the Worker comes first.
+
+1. **Deploy the Worker with no teams and get the Worker ID.** Set `teams.json` to `{ "teams": {}, "retiredTeamIds": [] }`, use a dummy `workerId` in `relay.json` (for example `pending`), and use a wrangler configuration without `RELAY_TOKEN_POWERUSER`. The first deployment that adds Durable Objects only works through the `deploy` route. Set `AWSBRIDGE_ISSUER` and run the following. `Subject: worker:<WORKER_ID>` in the output is the Worker ID ([Cloudflare documentation](https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-identity/#find-your-account-id-and-worker-id)).
+   ```
+   AWSBRIDGE_WRANGLER_DEPLOY_MODE=deploy mise run teams:deploy
+   ```
+2. **Deploy the template to each account** (see "AWS side" below). `McpWorkerId` is the ID from step 1 (without `worker:`). The allowed team IDs cannot be empty, so decide the team IDs first. Put the real `workerId` in `relay.json` too.
+3. **Create an Access application and a policy for each team** (the `teams` example in [`infra/cloudflare/`](infra/cloudflare/README.md)). The application path is `<connection host>/t/<team>/*`, and the policy is an Allow whose include is only a list of emails (no exclude or require). Do not share this policy with another application. Give the `type = "mcp"` application for the MCP Portal a separate policy with the same members (the Terraform example creates both from one list; editing them by hand outside Terraform lets the two drift apart). With any other shape, everyone in that team is refused (500).
+4. **Register the API token used to read membership** (see "Token for reading membership" below). `ACCESS_TEAM_DOMAIN` is needed too.
+   ```
+   mise run teams:secret
+   ```
+5. **Write `teams.json` and deploy.** If you grant a power user usage, add `RELAY_TOKEN_POWERUSER` to the wrangler configuration.
+   ```
+   mise run teams:deploy
+   ```
+   Then confirm in dev: a read-only call, refusal of a user outside the team, refusal at another team's entrance, 403 for `/t/<team>/mcp` on the issuer host, and stop and recovery.
+
+#### Checks and deployment
+
+- `mise run teams:check`: static checks that compare the settings, the generated file, the wrangler configuration, and the template. It does not call AWS or Cloudflare. Exit code 0 = no FAIL, 1 = FAIL, 2 = input missing or unreadable, and so on. Options: `--dir`, `--wrangler`, `--template`, `--params`, `--snapshot`, `--json` (write task arguments after `--`).
+- **Without `config/teams/params/`, the PassRole ARNs (S6) and the allowed teams (S7) are not compared** (you only get a WARN, and the exit code is 0). A template whose allowed teams differ from the grants goes unnoticed.
+- **Looking at the actual state (not verified against real services)**: `mise run teams:collect` reads, with read-only calls, IAM and CloudFormation (`--aws`; with more than one account, give `--profile <alias>=<AWS CLI profile>` for every alias; CloudFormation is read only in the regions you give, so pass the region of the stacks with `--region <region>`), the Access applications and policies (`--access`), and the deployed Worker (`--worker`), and saves them in `.teams-snapshot/`. For `--access` and `--worker`, pass an API token with read permissions in the environment variable `CLOUDFLARE_API_TOKEN`. Then compare with `mise run teams:check -- --snapshot .teams-snapshot`. **The saved files contain emails and account IDs** (`.teams-snapshot/` is gitignored; do not share or attach them).
+  ```
+  mise run teams:collect -- --aws --profile prod-app=<profile> --profile stg-web=<profile> --region <region> --access --worker
+  mise run teams:check -- --snapshot .teams-snapshot
+  ```
+- `mise run teams:diff -- --base <config/teams before the change>` prints the added and removed permissions as Markdown tables (material for review; the exit code is 0 even when something is added).
+- `mise run teams:deploy` deploys only if `teams:build` and then `teams:check` both succeed. When a downstream repository deploys with its own task or CI, keep the same order: **always run the build and the static check first, and do not deploy if either fails.**
+- Whether later deployments work through the default `versions` route has not been verified. If they fail, set `AWSBRIDGE_WRANGLER_DEPLOY_MODE=deploy`.
+
+#### AWS side (per target account)
+
+Deploy [`infra/aws/awsbridge-team.yaml`](infra/aws/awsbridge-team.yaml) as one stack per account. It creates the IAM OIDC provider (Cloudflare's issuer), the relay role (`awsbridge-relay`), and the team roles (`awsbridge-team-readonly` and optionally `awsbridge-team-poweruser`).
+
+- **Users may manage the roles in their own repository.** Copy and adjust the template, or build the same thing with your own IaC. Do not change the relay role's trust and Denies, the trust conditions of the team roles, or the explicit Denies. If you change the template, you can check your copy with `teams:check`'s `--template`.
+- It is **a separate stack** from email mode. To have both in one account, set `EmailStackExists=true` and pass `EmailStackName`, `EmailReadOnlyRoleName`, `EmailDebugRoleName`, and `EmailIssuerHost` (so that the team roles cannot change the email mode's roles, provider, or stack). Otherwise set `false` and leave the four empty. `EmailStackExists` has no default.
+- In the same AWS account, do not use the same Cloudflare issuer for anything else. This stack owns the provider and removes it on a full stop.
+- Do not enable power user in the Organizations management account, a StackSets delegated administrator account, or the administrator account of a StackSet (the template cannot check this).
+- **The PassRole lists (`PowerUserPassableEcsTaskRoleArns`, `PowerUserPassableBedrockServiceRoleArns`) take up to 5 ARNs and 840 characters each.** This keeps room for the stop and revoke policies within the limit of inline policies per role (10,240 characters). The limits keep it true that a stack that can be deployed can always be stopped, so do not raise them. The PassRole ARNs of a usage must be in these lists.
+
+Write the parameters in `config/teams/params/<alias>.json` (the values are examples; this is the form for `stg-web` of the sample settings).
+
+```json
+[
+  { "ParameterKey": "CloudflareAccountId", "ParameterValue": "0123456789abcdef0123456789abcdef" },
+  { "ParameterKey": "McpWorkerId", "ParameterValue": "example-mcp-worker-id" },
+  { "ParameterKey": "ReadOnlyAudience", "ParameterValue": "awsbridge-relay-readonly" },
+  { "ParameterKey": "AllowedSourceIdentities", "ParameterValue": "*@example.com" },
+  { "ParameterKey": "ReadOnlyAllowedTeams", "ParameterValue": "team-a,team-b" },
+  { "ParameterKey": "EmailStackExists", "ParameterValue": "false" }
+]
+```
+
+For an account with power user, add `EnablePowerUser=true`, `PowerUserAudience`, and `PowerUserAllowedTeams`.
+
+```
+aws cloudformation create-stack --stack-name awsbridge-team \
+  --template-body file://infra/aws/awsbridge-team.yaml \
+  --parameters file://config/teams/params/<alias>.json \
+  --capabilities CAPABILITY_NAMED_IAM
+```
+
+Use `update-stack` afterwards. A parameter not written in the parameter file **goes back to its default**, so write all the values you need, not only the ones you change (see "Stopping" for the caution while stopped).
+
+#### Token for reading membership
+
+The Worker checks membership by reading the Access policy through the Cloudflare API. The API token for this has **read-only permission** (`Access: Apps and Policies Read` or `Access: Policies Read`), is limited to the account, and is created and registered by the downstream user (`mise run teams:secret ACCESS_POLICY_READ_TOKEN`; never write the value in a file or an argument). Do not share it with CI or a person's token.
+
+- With no token, no permission, or when membership cannot be confirmed, the request is refused (the check is never skipped).
+- The list is re-read on the first request more than 5 minutes after the previous attempt. After a failure it retries at 30-second intervals, and a previously successful list is used up to 30 minutes after it was read. When the API rejects the token (401 or 403), the previous list is not used either.
+
+#### Removing a member
+
+1. Remove the email from the team's Access policy (if Terraform manages it, change it there and apply; if you edit by hand, edit the MCP Portal policy too, or the two drift apart).
+2. **Remove the user from the email mode's permissions too.** Otherwise the user can still get in through `/mcp`. Check both the Access policy of `/mcp` and `AWSBRIDGE_ALLOWED_SUBJECTS` / `AWSBRIDGE_DEBUG_ALLOWED_SUBJECTS` (`mise run deploy:aws` per account). A pattern such as `*@example.com` cannot exclude one person, so turn it into a list or remove the user on the Access side.
+3. The Worker picks up the change at the next re-read (normally within 5 minutes; up to 30 minutes if the Cloudflare API keeps failing). How fast the API reflects a change has not been verified against the real service.
+4. If the user could use power user, check in CloudTrail for things left behind (jobs, schedules, sharing, policy changes); `SourceIdentity` is the email. Removing the user does not stop what was created.
+
+`emailOverlapAccepted` (with a reason) in `teams.json` declares that the members of a team may overlap with the email mode's permissions, only while you are migrating from email mode. Delete it when the migration is done.
+
+#### Adding or changing a usage
+
+| Change | What to edit |
+|---|---|
+| Add a usage or change its contents (within accounts and kinds already granted) | `profiles/<usage>.json`, `grants` in `teams.json`, `values` in `accounts.json` → `mise run teams:deploy` (Worker settings only) |
+| Allow a new pair of team and account | the above, plus `ReadOnlyAllowedTeams` / `PowerUserAllowedTeams` of that account (update the stack first) |
+| Put power user in an account | `enablePowerUser` in `accounts.json`; `EnablePowerUser`, `PowerUserAudience`, `PowerUserAllowedTeams` of the template; `RELAY_TOKEN_POWERUSER` in wrangler |
+| Operations beyond the role's ceiling (adding PassRole ARNs and so on) | the template side must change (`PowerUserPassable*Arns` and so on) |
+
+A usage definition cannot contain actions in the explicit Denies, `sts:`, IAM write actions other than `iam:PassRole`, or actions with `*` (the build fails). Have a person review every change that widens permissions. Deploy the Worker first when removing, and AWS first when adding. When you delete a team, put its ID in `retiredTeamIds` so that it is never reused.
+
+#### Stopping
+
+These are the means when you suspect something. **None of them has been verified against the real services.** None of them reaches the email mode's roles.
+
+- **When in doubt, stop everything**: set `RelayStop=chain` and `RevokeIssuedBefore` (UTC `YYYY-MM-DDThh:mm:ssZ`, a time before now) on the stacks of all accounts. There is no tool to roll it out in bulk yet; you update each account.
+- **Delete the Worker**: no new credentials are issued. Credentials already issued remain for up to 15 minutes. `/mcp` of the same Worker stops too. A re-created Worker has a new ID, so it cannot be used until you update `McpWorkerId` in the template.
+- **`RelayStop`**: `readonly` or `poweruser` adds a deny-all to the team role of that kind only. `chain` adds a deny-all to the relay role and every team role and removes the OIDC provider. **It does not reach roles outside this stack.** Use `chain` if you suspect tampering with IAM or an unknown role.
+- **`RevokeIssuedBefore`**: refuses sessions issued before that time, for every kind.
+- **While stopping, change only the stop parameters** (for a stop by kind, `RelayStop` only). If you mix in other updates and they fail, the deny-all is rolled back with them. Update with the current template (an update in the console that uses the existing template, or `update-stack --use-previous-template` in the CLI) and keep the other parameters at their previous values (in the CLI, give `UsePreviousValue=true` for every parameter you do not change; otherwise they go back to the default).
+- While stopped, do not make a normal update from the parameter file: `RelayStop` and `RevokeIssuedBefore` would go back to their defaults and the stop would be lifted.
+- To recover, set `RelayStop=none`. Even if `RevokeIssuedBefore` stays set, sessions issued after that time are expected to work (not verified against the real services).
+
 ## Key rotation
 
 Rotate the signing key of the MCP Worker on a fixed schedule.
@@ -597,7 +806,7 @@ mise run install        # dependencies (pnpm install)
 mise run test           # unit + e2e (test:unit / test:e2e; the e2e tests start wrangler dev)
 mise run lint           # biome, type check, cfn-lint on the CloudFormation templates, Terraform samples
 mise run fmt            # format
-mise run build          # bundle the MCP Worker without deploying
+mise run build          # bundle the MCP Worker (also in the form with the team entrance) without deploying
 mise run dev            # run the MCP Worker locally
 mise run secrets:scan   # gitleaks on the commit history and the working tree
 ```

@@ -14,6 +14,8 @@ awsbridge は、Cloudflare Access で認証された利用者の身元を、利�
 
 awsbridge は MCP の中継です（`src/index.ts`、[`wrangler.jsonc`](wrangler.jsonc)）。利用者の身元を利用者ごとの AWS 一時認証情報（STS）に変換し、SigV4 署名して AWS MCP Server へ中継します。Cloudflare MCP Portal の背後に置くことを前提としています。引数 `aws_profile` で AWS アカウントを切り替えられます。
 
+利用者をチームに分けて権限を割り当てる別の入口（`/t/<team>/mcp`）もあります。実物の AWS・Cloudflare では未確認です（[チーム方式](#チーム方式tteammcp実物では未確認)）。何もしなければ、この入口は存在しません。
+
 対象のアカウントには、MCP 用のロールを 2 つ置きます。読み取り専用の `FederatedAwsBridgeMcpViewer` と、デバッグ用の `FederatedAwsBridgeMcpDebugger` です（「AWS 側（対象アカウントごと）」）。
 
 ## コンソールログインの廃止と片付け
@@ -500,6 +502,213 @@ var（任意。既定値を上書きするときだけ）: `ISSUER`（deploy 時
 
 下流リポジトリは上流の `wrangler.jsonc` を編集せず、自分の `wrangler.<name>.jsonc` の `alias` で自前の JSON（例 `deploy/profiles.json`）に向けます（「下流リポジトリでの運用」参照）。詳細は `docs/specs/architecture.md` の「マルチアカウント（aws_profile）」を参照してください。
 
+### チーム方式（`/t/<team>/mcp`。実物では未確認）
+
+> **チーム方式は、実物の AWS と Cloudflare では確かめていません。** 確かめたのは手元のテスト（相手は擬似の実装）と静的な検査までです。本番に使う前に、dev のアカウントと dev の Worker で、引き受け・拒否・停止が想定どおりに動くことを確かめてください。コードの `未確認:` のコメントと、テンプレートの `UNVERIFIED` のコメントが、実物の動きに頼っている所です。
+
+運用の手順（チームとメンバーの追加・除名、用途、停止）は、エージェント向けのスキル [`skills/awsbridge-teams/SKILL.md`](skills/awsbridge-teams/SKILL.md) にもまとめています（下流では `.claude/skills/awsbridge-teams` から指して使います）。
+
+Cloudflare Access の身元と**チーム**から、AWS の短命の認証情報を 3 段で作り、AWS MCP へ中継する方式です。いまの email 方式（`/mcp`）は変わりません。Worker の `main` が `src/index.ts`（[`wrangler.jsonc`](wrangler.jsonc)）のままなら、チームの入口は存在しません。
+
+| | email 方式 | チーム方式 |
+|---|---|---|
+| 入口 | `/mcp` | `/t/<team>/mcp`（`<team>` は `^[a-z0-9-]{1,16}$`） |
+| Worker の入口のファイル | `src/index.ts` | `src/index-team.ts`（`/t/` のほかは `src/index.ts` と同じ処理） |
+| AWS が信頼する issuer | Worker 自身 | Cloudflare（`https://oidc.cloudflare.com/accounts/<Cloudflare のアカウント ID>`） |
+| AWS のテンプレート | [`infra/aws/awsbridge.yaml`](infra/aws/awsbridge.yaml) | [`infra/aws/awsbridge-team.yaml`](infra/aws/awsbridge-team.yaml)（別のスタック） |
+| 使える利用者 | IAM の `AllowedSubjects` | チームごとの Access のポリシーの email の一覧 |
+| `aws_profile` | 一覧（`config/profiles.json`）の名前 | `<アカウントの別名>_<用途>` |
+
+```
+MCP クライアント ─▶ MCP Portal ─▶ Access（チームごとのアプリ。パスは /t/<team>）
+  ─▶ Worker: Access JWT とチームの AUD を照合 ─▶ 所属を確かめる（毎要求）
+       ─▶ 1. 中継ロール        AssumeRoleWithWebIdentity（Cloudflare が署名した Worker のトークン）
+       ─▶ 2. チーム用ロール    AssumeRole（SourceIdentity = email、セッションタグ awsbridge_team）
+       ─▶ 3. 用途で絞った認証情報  sts:GetScopedCredentials
+  ─▶ 3 の認証情報で SigV4 署名 ─▶ AWS MCP Server
+```
+
+- 利用者の認証情報（2 と 3）も中継ロールの認証情報（1）も Worker のメモリにだけ置き、クライアントには渡しません。
+- **issuer のホスト（`ISSUER` のホスト）では、チームの入口は 403 になります。** issuer のホストは STS が読むために Access の外に開けてあるためです。`ISSUER` は、MCP クライアントが接続するホストと別のホストにします。workers.dev の 1 つのホストだけで issuer と接続先を兼ねる構成では、チーム方式は使えません。`ISSUER` が無いか読めなければ 500 です。
+
+#### aws_profile と用途
+
+- 形は `<アカウントの別名>_<用途>` です（例 `prod-app_readonly`、`prod-app_athena-query`）。別名と用途は、それぞれ `[a-z0-9-]` の 24 文字までです。
+- 省略すると、チームの既定（`default`。必ず `_readonly`）を使います。無効な名前・割り当ての無い名前は、どのツールでも拒否します。既定には落としません。一覧は `list_aws_profiles` で返します（アカウント ID と ARN は含めません）。
+- `readonly` は固定で、チーム用ロール readonly（`ReadOnlyAccess`）を使います。ほかの用途は `config/teams/profiles/<用途>.json` で定義し、poweruser のロール（`PowerUserAccess`）の認証情報を、その用途のセッションポリシーで絞ります。見本は [`config/teams.example/profiles/`](config/teams.example/profiles/) の 5 つです。
+- どちらのロールにも、テンプレートの明示の Deny が付きます（AWS MCP を通らない呼び出し、awsbridge 自身の IAM とスタックの変更、ロールの連鎖、身元を増やす操作、秘密値の読み書き、取り消せない購入、KMS の鍵の破壊など）。Deny は下限であって境界ではありません。poweruser は、書き換えられる計算資源を通して、既存のロールの権限に届きます。
+- 流量制御は、アカウントの別名ごとです（既定は毎秒 5 件、同時 40、チームごとに 30、利用者ごとに 10。`accounts.json` の `limits` で変えます）。超えると 429 と `Retry-After` を返します。`/mcp` は通しません。同じアカウントを両方の方式で使うと、合計が AWS MCP の上限に近づきます。
+
+#### Worker の設定（下流リポジトリ）
+
+1 つの Worker が `/mcp` と `/t/<team>/mcp` の両方を持てます。下流の `wrangler.<name>.jsonc` を次の形にします（上流の見本は [`wrangler.team.jsonc`](wrangler.team.jsonc)）。
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "awsbridge-mcp",
+  "main": "src/index-team.ts",
+  "compatibility_date": "2026-07-21",
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "awsbridge-mcp.example.com", "custom_domain": true },
+    { "pattern": "awsbridge-oidc-mcp.example.com", "custom_domain": true }
+  ],
+  "alias": {
+    "awsbridge:profiles": "./deploy/profiles.json",
+    "awsbridge:teams": "./config/teams.generated.json"
+  },
+  "migrations": [{ "tag": "teams-v1", "new_sqlite_classes": ["TeamMembership", "AccountLimit"] }],
+  "oidc_tokens": [
+    { "binding": "RELAY_TOKEN_READONLY", "audience": "awsbridge-relay-readonly", "alg": "ES256" },
+    { "binding": "RELAY_TOKEN_POWERUSER", "audience": "awsbridge-relay-poweruser", "alg": "ES256" }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "TEAM_MEMBERSHIP", "class_name": "TeamMembership" },
+      { "name": "ACCOUNT_LIMIT", "class_name": "AccountLimit" }
+    ]
+  }
+}
+```
+
+- `enable_request_signal` が無いと、クライアントが切断しても流量制御の枠が期限（300 秒）まで残ります。付けていても、切断を検知できない場合は同じです（実物では未確認）。
+- `oidc_tokens` と `durable_objects` は、名前つきの環境（`env.<name>`）に**引き継がれません**。環境を使うなら、環境ごとに書きます。`alias` は一番上に書きます。
+- **poweruser の用途をどのチームにも与えていない間は、`RELAY_TOKEN_POWERUSER` を書きません。** 余分なバインディングは `teams:check` が FAIL にします。与えるときに足します。
+- `/mcp` を使わない Worker は、`awsbridge:profiles` に中身が `{}` の JSON を指せます。
+- 同じ Worker で `/mcp` も使うなら、その Worker の secret（`mise run secrets`）は引き続き要ります。
+- **この形の Worker は `mise run teams:deploy` で配ります。** `mise run deploy:worker` は、チームの設定のビルドも検査もしません。
+- **どの設定ファイルを使うかを、下流の mise の設定で必ず指定します。** 指定しないと、`teams:check` と `teams:deploy` は上流の見本 `wrangler.team.jsonc` を使います。名前つきの環境を書かない上の形では、`AWSBRIDGE_WRANGLER_ENV` を空文字にします（未設定だと `dev`）。`AWSBRIDGE_ISSUER` は issuer のホストの URL です。
+  ```toml
+  [env]
+  AWSBRIDGE_WRANGLER_CONFIG = "wrangler.awsbridge-mcp.jsonc"
+  AWSBRIDGE_WRANGLER_ENV = ""
+  AWSBRIDGE_ISSUER = "https://awsbridge-oidc-mcp.example.com"
+  ```
+
+#### 設定ファイル
+
+下流リポジトリの `config/teams/` に置きます。[`config/teams.example/`](config/teams.example/) を写して始めます。上流の `.gitignore` は `config/teams/` を除いているので、private の下流で版を管理するなら `git add -f config/teams` で追加します。
+
+| ファイル | 中身 |
+|---|---|
+| `teams.json` | チーム ごとの Access の対応（`accountId`・`appId`・`aud`・`policyId`）、`default`、`grants`（アカウントの別名 → 用途の一覧）、退役したチーム ID（`retiredTeamIds`）。メンバーの email は書きません（正本は Access のポリシー） |
+| `accounts.json` | アカウントの別名ごとの `accountId`、`accountRole`（`member` のほかは poweruser を置けません）、`enablePowerUser`、`targetRegion`、`limits`、用途に入れる値（`values`） |
+| `relay.json` | 全アカウント共通の値。Cloudflare のアカウント ID、Worker の ID、aud、ロールのパスと名前、`SourceIdentity` の許可パターン。テンプレートのパラメーターと同じ値にします |
+| `profiles/<用途>.json` | 用途の定義（`description`・`durationSeconds`（1〜600 秒）・`flags`・`accountValues`・`policy`） |
+| `params/<別名>.json` | アカウントごとのテンプレートのパラメーター（`aws cloudformation` の `--parameters file://` の形） |
+
+`mise run teams:build` が検証して `config/teams.generated.json`（gitignore）を作り、Worker はそれを取り込みます。
+
+#### 導入の順
+
+テンプレートは Worker の ID を必要とするので、Worker が先です。
+
+1. **チームの無い設定で Worker を配り、Worker の ID を得ます。** `teams.json` を `{ "teams": {}, "retiredTeamIds": [] }` にし、`relay.json` の `workerId` は仮の値（例 `pending`）、wrangler の設定は `RELAY_TOKEN_POWERUSER` を外した形にします。Durable Object を足す最初の配置は、`deploy` の経路でしか通りません。`AWSBRIDGE_ISSUER` を設定して、次を流します。出力の `Subject: worker:<WORKER_ID>` が Worker の ID です（[Cloudflare の文書](https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-identity/#find-your-account-id-and-worker-id)）。
+   ```
+   AWSBRIDGE_WRANGLER_DEPLOY_MODE=deploy mise run teams:deploy
+   ```
+2. **アカウントごとにテンプレートを流します**（下の「AWS 側」）。`McpWorkerId` は手順 1 の ID（`worker:` を除く）です。許可するチームの ID は空にできないので、先にチーム ID を決めます。`relay.json` の `workerId` も本物にします。
+3. **チームごとの Access のアプリとポリシーを作ります**（[`infra/cloudflare/`](infra/cloudflare/README.md) の `teams` の例）。アプリのパスは `<接続先のホスト>/t/<team>/*`、ポリシーは Allow で、include が email の一覧だけ（exclude・require なし）にします。このポリシーはほかのアプリと共有しないでください。MCP Portal 用の `type = "mcp"` のアプリには、同じメンバーの別のポリシーを付けます（Terraform の例は 1 つの一覧から 2 つを作ります。Terraform の外で手で直すと、2 つがずれます）。ほかの形があると、そのチームは全員が拒否されます（500）。
+4. **所属の読み取り用の API トークンを登録します**（下の「所属の読み取り用のトークン」）。`ACCESS_TEAM_DOMAIN` も要ります。
+   ```
+   mise run teams:secret
+   ```
+5. **`teams.json` を書き、配ります。** poweruser の用途を与えるなら、wrangler の設定に `RELAY_TOKEN_POWERUSER` を足します。
+   ```
+   mise run teams:deploy
+   ```
+   そのあと、dev で、読み取りの呼び出し、チーム外の利用者の拒否、別のチームの入口の拒否、issuer のホストの `/t/<team>/mcp` が 403 になること、停止と復旧を確かめます。
+
+#### 検査と配置
+
+- `mise run teams:check`: 設定・生成物・wrangler の設定・テンプレートを突き合わせる静的な検査です。AWS と Cloudflare は呼びません。終了コードは 0 = FAIL なし、1 = FAIL あり、2 = 入力が無いか読めないなど。オプションは `--dir`・`--wrangler`・`--template`・`--params`・`--snapshot`・`--json` です（タスクの引数は `--` の後に書きます）。
+- **`config/teams/params/` を置かないと、PassRole の ARN（S6）と許可チーム（S7）の突き合わせは行いません**（WARN が出るだけで、終了コードは 0 です）。テンプレートの許可チームが割り当てと違っても、気づけません。
+- **実際の状態を見る（実物では未確認）**: `mise run teams:collect` が、IAM・CloudFormation（`--aws`。アカウントが複数あるときは、全部の別名に `--profile <別名>=<AWS CLI のプロファイル>`。CloudFormation は指定したリージョンしか読まないので、スタックのあるリージョンを `--region <リージョン>` で渡します）、Access のアプリとポリシー（`--access`）、配置済みの Worker（`--worker`）を読み取りだけで集め、`.teams-snapshot/` に保存します。`--access` と `--worker` は、読み取り権限の API トークンを環境変数 `CLOUDFLARE_API_TOKEN` で渡します。続けて `mise run teams:check -- --snapshot .teams-snapshot` で突き合わせます。**保存物には email とアカウント ID が入ります**（`.teams-snapshot/` は gitignore 済み。共有や添付をしないでください）。
+  ```
+  mise run teams:collect -- --aws --profile prod-app=<プロファイル> --profile stg-web=<プロファイル> --region <リージョン> --access --worker
+  mise run teams:check -- --snapshot .teams-snapshot
+  ```
+- `mise run teams:diff -- --base <変更前の config/teams>` は、権限の増減を Markdown の表で出します（レビューの材料。「増」があっても終了コードは 0）。
+- `mise run teams:deploy` は、`teams:build` → `teams:check` が両方成功した場合だけ配ります。下流が自分のタスクやCI で配るときも、**ビルドと静的な検査を必ず先に通し、失敗したら配らない**順にしてください。
+- 2 回目以降の配置が既定の `versions` の経路で通るかは、確かめていません。失敗するときは `AWSBRIDGE_WRANGLER_DEPLOY_MODE=deploy` を指定します。
+
+#### AWS 側（対象アカウントごと）
+
+[`infra/aws/awsbridge-team.yaml`](infra/aws/awsbridge-team.yaml) を、アカウントごとに 1 スタックで流します。IAM の OIDC プロバイダー（Cloudflare の issuer）、中継ロール（`awsbridge-relay`）、チーム用ロール（`awsbridge-team-readonly`、任意で `awsbridge-team-poweruser`）ができます。
+
+- **ロールは、使う側が自分のリポジトリで管理して構いません。** テンプレートを写して直す、自分の IaC で同じものを作る、のどちらでもよいです。中継ロールの信頼と Deny、チーム用ロールの信頼の条件、明示の Deny は変えないでください。変えた場合、`teams:check` の `--template` でその写しを検査できます。
+- email 方式とは**別のスタック**です。同じアカウントに両方を置くときは `EmailStackExists=true` にして `EmailStackName`・`EmailReadOnlyRoleName`・`EmailDebugRoleName`・`EmailIssuerHost` を渡します（チーム用ロールが email 方式のロール・プロバイダー・スタックを書き換えられないようにするため）。無ければ `false` にして 4 つは空にします。`EmailStackExists` に既定はありません。
+- 同じ AWS アカウントで、同じ Cloudflare の issuer を別の用途に使わないでください。このスタックがプロバイダーを持ち、全停止では削除します。
+- poweruser は、Organizations の管理アカウント、StackSets の委任された管理者のアカウント、StackSet の管理アカウントでは有効にしないでください（テンプレートは確かめられません）。
+- **PassRole の一覧（`PowerUserPassableEcsTaskRoleArns`・`PowerUserPassableBedrockServiceRoleArns`）は、それぞれ 5 件・840 文字までです。** ロール 1 つのインラインポリシーの上限（10,240 文字）に、停止と失効のポリシーが必ず入る余地を残すためです。配れたスタックは必ず停止できる、という関係を保つための上限なので、引き上げないでください。用途の PassRole の ARN は、この一覧の中にある必要があります。
+
+パラメーターは `config/teams/params/<別名>.json` に書きます（値は例。見本の設定の `stg-web` に当たる形）。
+
+```json
+[
+  { "ParameterKey": "CloudflareAccountId", "ParameterValue": "0123456789abcdef0123456789abcdef" },
+  { "ParameterKey": "McpWorkerId", "ParameterValue": "example-mcp-worker-id" },
+  { "ParameterKey": "ReadOnlyAudience", "ParameterValue": "awsbridge-relay-readonly" },
+  { "ParameterKey": "AllowedSourceIdentities", "ParameterValue": "*@example.com" },
+  { "ParameterKey": "ReadOnlyAllowedTeams", "ParameterValue": "team-a,team-b" },
+  { "ParameterKey": "EmailStackExists", "ParameterValue": "false" }
+]
+```
+
+poweruser を置くアカウントでは、`EnablePowerUser=true`、`PowerUserAudience`、`PowerUserAllowedTeams` を足します。
+
+```
+aws cloudformation create-stack --stack-name awsbridge-team \
+  --template-body file://infra/aws/awsbridge-team.yaml \
+  --parameters file://config/teams/params/<別名>.json \
+  --capabilities CAPABILITY_NAMED_IAM
+```
+
+2 回目以降は `update-stack` にします。パラメーターのファイルに書いていないパラメーターは**既定値に戻る**ので、変えたい値だけでなく、必要な値をすべてファイルに書きます（停止中の注意は「止め方」）。
+
+#### 所属の読み取り用のトークン
+
+所属は、Worker が Cloudflare の API で Access のポリシーを読んで確かめます。そのための API トークンは、**読み取りだけの権限**（`Access: Apps and Policies Read` か `Access: Policies Read`）で、対象のアカウントに限って、下流の利用者が作って登録します（`mise run teams:secret ACCESS_POLICY_READ_TOKEN`。値はファイルにも引数にも書きません）。CI や人のトークンと共有しないでください。
+
+- トークンが無い、権限が無い、確認できないときは拒否します（所属の確認を飛ばして通しません）。
+- 読み直しは、前回から 5 分を過ぎた次の要求のときです。失敗したら 30 秒の間隔で試し直し、成功していた値は、成功から 30 分まで使います。ただし、API がトークンを拒否した（401・403）ときは、前の値も使いません。
+
+#### 外した人を止める
+
+1. チームの Access のポリシーから email を外します（Terraform で管理しているなら、そちらを直して反映します。手で直すなら、MCP Portal 用のポリシーも直さないと 2 つがずれます）。
+2. **email 方式の許可からも外します。** 残っていると、`/mcp` から入り続けられます。`/mcp` の Access のポリシーと、`AWSBRIDGE_ALLOWED_SUBJECTS`・`AWSBRIDGE_DEBUG_ALLOWED_SUBJECTS`（アカウントごとに `mise run deploy:aws`）の両方を見てください。`*@example.com` のようなパターンは、1 人だけを外せないので、列挙に直すか Access 側で外します。
+3. Worker への反映は、次の読み直しからです（通常は最長 5 分。Cloudflare の API が失敗し続けると最長 30 分）。API への反映の速さは、実物では確かめていません。
+4. poweruser を使えた人なら、残したもの（ジョブ・スケジュール・共有・ポリシーの書き換え）が無いかを CloudTrail で確かめます（`SourceIdentity` が email です）。外しても、作られたものは止まりません。
+
+`teams.json` の `emailOverlapAccepted`（理由つき）は、email 方式から移している間だけ、そのチームのメンバーが email 方式の許可と重なることを認める宣言です。移し終えたら消してください。
+
+#### 用途を足す・変える
+
+| 変えること | 直す所 |
+|---|---|
+| 用途を足す・中身を変える（割り当て済みのアカウントと種類の範囲） | `profiles/<用途>.json`、`teams.json` の `grants`、`accounts.json` の `values` → `mise run teams:deploy`（Worker の設定だけで済みます） |
+| 新しいチーム・アカウントの組を許す | 上に加えて、そのアカウントの `ReadOnlyAllowedTeams`・`PowerUserAllowedTeams`（先にスタックを更新） |
+| アカウントに poweruser を置く | `accounts.json` の `enablePowerUser`、テンプレートの `EnablePowerUser`・`PowerUserAudience`・`PowerUserAllowedTeams`、wrangler の `RELAY_TOKEN_POWERUSER` |
+| ロールの上限を超える操作（PassRole の ARN を足す、など） | テンプレート側（`PowerUserPassable*Arns` など）の変更が要ります |
+
+用途の定義には、明示の Deny にある Action、`sts:`、`iam:PassRole` のほかの IAM の書き込み、`*` を含む Action は書けません（ビルドが失敗します）。権限が増える変更は、人がレビューしてください。外すときは Worker を先に、足すときは AWS を先に配ります。チームを消すときは、ID を `retiredTeamIds` に入れて使い回さないようにします。
+
+#### 止め方
+
+疑いがあるときの手段は次のとおりです。**どれも実物では確かめていません。** また、どれも email 方式のロールには届きません。
+
+- **迷ったら全停止**: 全アカウントのスタックで `RelayStop=chain` と `RevokeIssuedBefore`（UTC の `YYYY-MM-DDThh:mm:ssZ`。今より前の時刻）を設定します。一括で配る道具はまだ無く、アカウントごとの更新になります。
+- **Worker を消す**: 新しい認証情報の発行が止まります。発行済みの認証情報は最長 15 分残ります。同じ Worker が持つ `/mcp` も止まります。Worker を作り直すと ID が変わるので、テンプレートの `McpWorkerId` を更新するまで使えません。
+- **`RelayStop`**: `readonly`・`poweruser` はその種類のチーム用ロールだけに全拒否を付けます。`chain` は中継ロールとすべてのチーム用ロールに全拒否を付け、OIDC プロバイダーを消します。**このスタックの外のロールには届きません。** IAM の改変や、知らないロールの疑いがあるときは `chain` を使います。
+- **`RevokeIssuedBefore`**: その時刻より前に発行したセッションを、すべての種類で拒否します。
+- **停止のときは、停止のパラメーターだけを変えます**（種類の停止は `RelayStop` だけ）。ほかの更新を混ぜると、失敗したときに全拒否ごと巻き戻ります。いまのテンプレートを使う更新（コンソールの既存のテンプレートを使う更新、CLI の `update-stack --use-previous-template`）で、ほかのパラメーターは前の値を使います（CLI では、変えないパラメーターすべてに `UsePreviousValue=true` を付けます。付けないと既定値に戻ります）。
+- 停止中は、パラメーターのファイルでの通常の更新をしないでください。`RelayStop` と `RevokeIssuedBefore` が既定に戻り、停止が解けます。
+- 復旧は、`RelayStop=none` に戻します。`RevokeIssuedBefore` は残していても、その時刻より後のセッションは通る想定です（実物では未確認）。
+
 ## 鍵の差し替え
 
 MCP の Worker の署名鍵は、間隔を決めて差し替えます。
@@ -597,7 +806,7 @@ mise run install        # 依存パッケージ（pnpm install）
 mise run test           # Unit + E2E（test:unit / test:e2e。E2E は wrangler dev を起動して検証する）
 mise run lint           # biome・型チェック・CloudFormation テンプレートの cfn-lint・Terraform サンプルの検査
 mise run fmt            # フォーマット
-mise run build          # MCP の Worker をデプロイせずにバンドルする
+mise run build          # MCP の Worker（チームの入口を持つ形も）をデプロイせずにバンドルする
 mise run dev            # MCP の Worker を手元で起動する
 mise run secrets:scan   # gitleaks でコミットの履歴と作業ツリーを検査する
 ```

@@ -11,3 +11,9 @@ access_policy_ids = ["00000000-0000-0000-0000-000000000000"]
 # create_portal             = true
 # portal_hostname           = "mcp-portal.example.com"
 # portal_oauth_allowed_uris = ["https://claude.ai/api/mcp/auth_callback"]
+
+# チーム方式（teams.tf。実物では未確認）。書かなければ何も作らない。
+# teams = {
+#   "team-a" = { member_emails = ["user@example.com", "admin@example.com"] }
+#   "team-b" = { member_emails = ["user@example.org"] }
+# }

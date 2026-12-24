@@ -61,6 +61,23 @@ terraform apply
 2. issuer のホストに来た `/mcp` は Access を通らず、Worker の Access JWT の検証で 401 になる。`curl -i https://<issuer_host>/mcp` が 401、`https://<issuer_host>/.well-known/openid-configuration` が 200 になることを確かめる。workers.dev と Preview URL は Worker の設定（`workers_dev` / `preview_urls` を `false`）で閉じる。
 3. `auth_type = "oauth"` の MCP サーバーを API / Terraform で作ると、管理者の資格がなく `waiting` のままになることがある。ダッシュボードの MCP servers から一度認証して Ready にする。
 
+## チーム方式（`teams.tf`。実物では未確認）
+
+`teams` を指定すると、チーム方式の入口（`/t/<team>/mcp`）の分を追加します。指定しなければ（既定 `{}`）何も作らず、上の構成は変わりません。この部分は、実物の Cloudflare では動きを確かめていません。特に、パスを絞ったアプリの AUD が Worker に届くこと、MCP Portal から `/t/<team>/mcp` に利用者ごとに接続できることは、dev で確かめてください。全体の手順はリポジトリの README の「チーム方式」を参照してください。
+
+| 変数 | 必須 | 説明 |
+|---|---|---|
+| `teams` | いいえ | `{ "<チーム ID>" = { member_emails = [...] } }`。チーム ID は `^[a-z0-9-]{1,16}$`。email はワイルドカードなし |
+
+チームごとに、reusable policy を 2 つ（どちらも Allow、include は同じ `member_emails` から作る email だけ）、パス `/t/<team>/*` の self-hosted アプリ、MCP サーバー、`type = "mcp"` のアプリを作ります。ポリシーの 1 つは self-hosted アプリ用（Worker が所属の確認に読むのはこちら）、もう 1 つは `type = "mcp"` のアプリ用です。`mise run teams:check -- --snapshot` は、所属のポリシーをほかのアプリと共有していると FAIL にするため、分けています。`create_portal = true` なら MCP Portal にも `on_behalf = true` で登録します。
+
+- **ポリシーを Terraform の外（ダッシュボードや API）で手で変えると、2 つのポリシーがずれます。** 片方だけを直すと、MCP Portal の表示や接続と、Worker の所属の判定が食い違います。メンバーの変更は `member_emails` で行ってください。急いで手で直すときは 2 つとも直し、あとで Terraform に反映します。
+- ポリシーには、email の include のほかの規則（exclude・require・ドメインやグループの include）を足さないでください。Worker はそのチームを全員拒否します。メンバーの追加と削除は `member_emails` を直して apply します。
+- 出力 `team_access` の値を、`config/teams/teams.json` の各チームの `access` に書きます。
+- `create_portal = false` のときは、出力 `team_mcp_server_ids` を、MCP Portal を管理している側の `servers` に `on_behalf = true` で追加します。
+- 利用者が MCP Portal にログインするには、MCP Portal の側のポリシー（`access_policy_ids`）でも許可されている必要があります。
+- 所属の読み取り用の API トークン（`ACCESS_POLICY_READ_TOKEN`）は、この Terraform では作りません。読み取りだけの権限で別に作り、`mise run teams:secret` で登録します。
+
 ## MCP Portal 側の注意
 
 - MCP Portal の **Require user auth は Enabled にする**（Terraform では portal の `servers[].on_behalf = true`）。Disabled（`false`）だと MCP Portal が管理者の資格を全員で共用して接続し、全員が管理者の身元で AWS のロールを引き受けてしまう。既存の MCP Portal に足す場合も必ず `on_behalf = true` にする。MCP Portal の画面で、このサーバーに利用者ごとの「Sign Out」が出ていれば利用者ごとの認証になっている。

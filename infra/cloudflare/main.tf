@@ -17,6 +17,13 @@ locals {
       precedence = i + 1
     }
   ]
+
+  # MCP Portal（<portal>/servers-callback）とダッシュボードが MCP サーバーとして OAuth 接続するためのコールバック。
+  # 無いと「Redirect URI not allowed by application configuration」になり、MCP サーバーが waiting のままになる。
+  oauth_redirect_uris = concat(
+    ["https://dash.cloudflare.com/${var.account_id}/one/access-controls/ai-controls/mcp-server/oauth-callback/*"],
+    var.portal_hostname == null ? [] : ["https://${var.portal_hostname}/servers-callback"],
+  )
 }
 
 check "portal_hostname_required" {
@@ -51,12 +58,7 @@ resource "cloudflare_zero_trust_access_application" "worker" {
       enabled                = true
       allow_any_on_localhost = true
       allow_any_on_loopback  = true
-      # MCP Portal（<portal>/servers-callback）とダッシュボードが MCP サーバーとして OAuth 接続するためのコールバック。
-      # 無いと「Redirect URI not allowed by application configuration」になり、MCP サーバーが waiting のままになる。
-      allowed_uris = concat(
-        ["https://dash.cloudflare.com/${var.account_id}/one/access-controls/ai-controls/mcp-server/oauth-callback/*"],
-        var.portal_hostname == null ? [] : ["https://${var.portal_hostname}/servers-callback"],
-      )
+      allowed_uris           = local.oauth_redirect_uris
     }
   }
 
@@ -184,14 +186,23 @@ resource "cloudflare_zero_trust_access_ai_controls_mcp_portal" "this" {
   name       = var.name
   hostname   = var.portal_hostname
 
-  servers = [
-    {
-      server_id = cloudflare_zero_trust_access_ai_controls_mcp_server.this.id
-      # 必ず true（利用者ごとの認証）。false だと MCP Portal が管理者の資格を全員で共用して接続し、
-      # 全員が管理者の身元で AWS のロールを引き受けてしまう（awsbridge は利用者本人の身元で権限を決める）。
-      on_behalf = true
-    },
-  ]
+  # 2 つ目からはチーム方式の MCP サーバー（teams.tf。var.teams が空なら足さない）。
+  servers = concat(
+    [
+      {
+        server_id = cloudflare_zero_trust_access_ai_controls_mcp_server.this.id
+        # 必ず true（利用者ごとの認証）。false だと MCP Portal が管理者の資格を全員で共用して接続し、
+        # 全員が管理者の身元で AWS のロールを引き受けてしまう（awsbridge は利用者本人の身元で権限を決める）。
+        on_behalf = true
+      },
+    ],
+    [
+      for server in cloudflare_zero_trust_access_ai_controls_mcp_server.team : {
+        server_id = server.id
+        on_behalf = true
+      }
+    ],
+  )
 
   depends_on = [cloudflare_zero_trust_access_application.portal]
 }

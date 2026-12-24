@@ -1,7 +1,7 @@
 # awsbridge アーキテクチャ仕様（初版・設計合意メモ）
 
 - 作成日: 2026-11-05
-- 状態: 本体実装済み・実環境で通し確認済み（2026-11-05: Portal → Access → Worker → STS → AWS MCP、aws_profile による読み取り専用 / デバッグロールの切り替え、デバッグ専用権限が MCP 経由でのみ通ること）
+- 状態: 本体実装済み・実環境で通し確認済み（チーム方式は除く。[チーム方式](#チーム方式tteammcp)は実物では未確認。以下は email 方式: 2026-11-05: Portal → Access → Worker → STS → AWS MCP、aws_profile による読み取り専用 / デバッグロールの切り替え、デバッグ専用権限が MCP 経由でのみ通ること）
 - 改訂: 2026-11-12 人のコンソールのロールが Viewer / Administrator の 2 つになった（Developer は廃止）ことに合わせて、MCP 用ロールとの関係を直した。MCP の Debugger を「Administrator か Developer を持つ人にだけ」渡す規則を取り下げ、割り当ては設定で決めることにした（設計の決定）
 - 前身: [youyo/aws-mcp-gateway](https://github.com/youyo/aws-mcp-gateway)（Go 製。OIDC 認証付き AWS MCP Server リバースプロキシ）
 
@@ -319,6 +319,63 @@ Access JWT の検証は毎リクエスト行う。一方、STS から取得済�
 | 未対応メソッド | 405 | （本文 `Method Not Allowed`） |
 
 STS の `invalid_token` を 401 ではなく 502 `upstream_auth_failed` にした理由: Worker 自身が発行した JWT が AWS に拒否されるのは、署名鍵・issuer・JWKS 公開・IAM OIDC プロバイダーなどサーバー側の設定不整合であり、利用者が Access で再認証し直しても直らない。401 を返すとクライアントが再認証を繰り返すだけになる。前身の aws-mcp-gateway はこれを 401 にしていたが、原因が利用者側にないので意図的に変えた。
+
+## チーム方式（`/t/<team>/mcp`）
+
+利用者をチームに分け、チームごとに使えるアカウントと用途を割り当てる、`/mcp`（以下「email 方式」）とは別の入口。**実物の AWS と Cloudflare では未確認**で、確かめたのは擬似の実装を相手にしたテストと静的な検査だけ。上の章（構成 A'、ロール構成、CSRF、キャッシュ、エラー）は email 方式の説明で、チーム方式で違う所をここに書く。手順は README の「チーム方式」。
+
+### 構成
+
+- Worker の入口は `src/index-team.ts`。パスが `/t/` で始まる要求だけをチーム方式で処理し、ほかは `src/index.ts` にそのまま渡す。設定（`awsbridge:teams`）にチームが無ければ、チームの入口は 404。設定が不正なら `/t/` だけが 500 で、`/mcp` は動く。
+- AWS が信頼する issuer は Cloudflare（Worker の `oidc_tokens` バインディングが出すトークン。`sub` は `worker:<Worker の ID>`、ES256）。Worker は AWS 向けの署名鍵を持たない。
+- 認証情報は 3 段で作る。
+
+| 段 | 呼び出し | 寿命 | キャッシュ |
+|---|---|---|---|
+| 1. 中継ロール | `AssumeRoleWithWebIdentity`（readonly と poweruser で別の audience） | 900 秒 | isolate 内（残り 300 秒で取り直す） |
+| 2. チーム用ロール | `AssumeRole`。`SourceIdentity` = email、タグ `awsbridge_team`、セッション名 `awsbridge-<team>-<発行の番号>` | 900 秒 | 1 の呼び出しの中だけで使う |
+| 3. 用途で絞る | `sts:GetScopedCredentials`（用途のセッションポリシー） | readonly は 300〜600 秒、poweruser は用途ごとに 600 秒まで | readonly だけ（残り 120 秒で取り直す）。poweruser はしない |
+
+- チーム用ロールはアカウントごとに readonly（`ReadOnlyAccess`）と、任意の poweruser（`PowerUserAccess`）の 2 つ。用途を足すのは Worker の設定だけで、ロールは増やさない。ロールが上限で、用途のポリシーはその中を絞る。
+- テンプレートは `infra/aws/awsbridge-team.yaml`（email 方式の `awsbridge.yaml` とは別のスタック）。
+
+### 要求の判定の順
+
+設定の妥当性 → `ISSUER` のホストなら 403（`ISSUER` が無ければ 500） → パスと既知のチーム（404） → メソッド → `Origin` → POST の Content-Type → Access JWT（署名、`aud` はそのチームのアプリのもの 1 つ、email 必須で `SourceIdentity` に使える形） → 本文 → **所属** → `aws_profile` の解決 → 流量制御 → 認証情報 → 中継。`ISSUER` のホストは Access の外に開けるので、チームの入口は置かない。
+
+### 所属
+
+- 正本は Access の reusable policy の email の一覧。チームごとの Durable Object が API で読み、毎要求で、キャッシュした認証情報より先に判定する。
+- 受け付ける形は Allow で include が email だけ、exclude と require が空のもの。ほかの形はチーム全体を拒否する（500）。
+- アプリはチームごとに、パス `/t/<team>/*` の self-hosted アプリ。所属のポリシーはそのアプリだけに付け、MCP Portal 用の `mcp` 型アプリには同じメンバーの別のポリシーを付ける（`teams:check --snapshot` は共有を FAIL にする）。2 つは手で直すとずれる。
+- 読み直しは前回から 300 秒を過ぎた次の要求。失敗したら 30 秒の間隔で試し、成功した一覧は 1800 秒まで使う。API がトークンを拒否（401・403）したら前の値も使わない。確認できないときは拒否する。
+
+### 境界と、境界ではないもの
+
+- **境界**: AWS アカウントの境目、ロールの信頼ポリシー（Worker の ID・audience・許可チーム・`SourceIdentity` のパターン）、ロールの権限の上限と明示の Deny。
+- **境界ではないもの**: 用途の指定（チームに割り当てた中から利用者かモデルが選ぶ）、用途の Allow の外側にある poweruser の到達範囲（書き換えられる計算資源を通して、既存のロールの権限に届く）。同じアカウントの中で、チーム同士の資源は分離しない。
+- Worker とその配置の権限は、許可したチームのロールを引き受けられる。Worker を書き換えられる人は、身元（`SourceIdentity`）も自由に入れられる。
+
+### 流量制御
+
+アカウントの別名ごとの Durable Object が、毎秒の数と同時の数（全体・チームごと・利用者ごと）を数える。待ち行列からあふれたら 429 と `Retry-After`（JSON-RPC は -32051）。`/mcp` は通らないので、両方の方式の合計は数えない。切断の通知（`enable_request_signal`）が効かないと、枠は期限（300 秒）まで残る。
+
+### エラー
+
+email 方式の表に加えて、JSON-RPC の要求に -32050（チームのメンバーでない = 200、所属を確認できない = 503、設定の不正 = 500。通知は 403）と -32051（流量制限、429）を使う。割り当ての無い `aws_profile` は既定に落とさず `unknown_aws_profile` を返す。
+
+### 停止
+
+テンプレートの `RelayStop`（`readonly`・`poweruser` は、その種類のチーム用ロールに全拒否。`chain` は中継ロールと全チーム用ロールに全拒否を付けて OIDC プロバイダーを消す）と `RevokeIssuedBefore`（その時刻より前のセッションの拒否）。スタックの外のロールと email 方式のロールには届かない。Worker を消すと新しい発行が止まる。迷ったときは全アカウントで `chain` と `RevokeIssuedBefore`。一括で配る道具は無い。
+
+### 未確認（実物で確かめること）
+
+- Cloudflare のトークンの claim と寿命、STS がその issuer を受け付けること、信頼ポリシーの条件キー
+- `GetScopedCredentials` で絞った認証情報で、AWS MCP の各ツールが動くこと
+- Access のポリシーを読んだ結果の形と、変更が反映される速さ。読み取り権限のトークンで足りること
+- パスを絞った Access のアプリと、MCP Portal からの利用者ごとの接続
+- 停止と失効の効き方（スタックの更新の途中の失敗を含む）
+- `oidc_tokens` と Durable Object を持つ Worker の、2 回目以降の配置の経路
 
 ## テスト方針
 
