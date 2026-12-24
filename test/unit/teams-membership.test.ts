@@ -208,7 +208,6 @@ describe("取得の失敗", () => {
   const failures: [string, Reply][] = [
     ["429", () => httpError(429)],
     ["500", () => httpError(500)],
-    ["404", () => httpError(404)],
     [
       "3xx",
       () => new Response(null, { status: 302, headers: { location: "https://example.com" } }),
@@ -366,15 +365,55 @@ describe("読み取りのトークン", () => {
     expect(await create("").check(query())).toBe("unavailable");
   });
 
-  it.each([401, 403])("%i（権限が無い）: 前回の値も使わない", async (status) => {
+  it.each([401, 403, 404])(
+    "%i（権限が無いか、ポリシーが無い）: 前回の値も使わない",
+    async (status) => {
+      const { core, api, advance } = setup();
+      await core.check(query());
+      api.down(status);
+      advance(301);
+      expect(await core.check(query())).toBe("unavailable");
+      api.down(500);
+      advance(31);
+      expect(await core.check(query())).toBe("unavailable");
+    },
+  );
+});
+
+describe("ポリシーが消されたとき（404）", () => {
+  it("成功していなければ unavailable", async () => {
+    const { core, api } = setup();
+    api.down(404);
+    expect(await core.check(query())).toBe("unavailable");
+  });
+
+  it("30 秒の間隔で再試行し、成功の応答に戻れば、また一覧で判定する", async () => {
     const { core, api, advance } = setup();
     await core.check(query());
-    api.down(status);
+    api.down(404);
     advance(301);
-    expect(await core.check(query())).toBe("unavailable");
+    expect(await core.check(query(ALICE))).toBe("unavailable");
+    api.members(CAROL);
+    advance(30);
+    expect(await core.check(query(CAROL))).toBe("unavailable");
+    expect(api.calls).toHaveLength(2);
+    advance(0, 1);
+    expect(await core.check(query(CAROL))).toBe("member");
+    expect(await core.check(query(ALICE))).toBe("not_member");
+    expect(api.calls).toHaveLength(3);
+  });
+
+  it("保存値にも前回の一覧が残らず、作り直しても使わない", async () => {
+    const { core, create, api, storage, advance } = setup();
+    await core.check(query());
+    api.down(404);
+    advance(301);
+    await core.check(query());
+    expect(JSON.stringify([...storage.data])).not.toContain(ALICE);
+    expect(await create().check(query(ALICE))).toBe("unavailable");
     api.down(500);
     advance(31);
-    expect(await core.check(query())).toBe("unavailable");
+    expect(await create().check(query(ALICE))).toBe("unavailable");
   });
 });
 

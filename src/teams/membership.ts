@@ -38,7 +38,7 @@ type PolicyRead =
   | { kind: "ok"; emails: string[] }
   | { kind: "invalid_shape" }
   | { kind: "failed" }
-  | { kind: "denied" }; // トークンに権限が無い
+  | { kind: "denied" }; // 前回の一覧を使わない失敗。トークンに権限が無いか、ポリシーが無い（消された）
 
 const STORAGE_KEY = "membership";
 
@@ -224,7 +224,7 @@ export class MembershipCore implements MembershipChecker {
       });
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
-        const denied = response.status === 401 || response.status === 403;
+        const denied = [401, 403, 404].includes(response.status);
         return { kind: denied ? "denied" : "failed" };
       }
       const body: unknown = await response.json();

@@ -42,7 +42,7 @@ mise run teams:diff -- --base <変更前の config/teams を置いたディレ�
 - `<変更前の config/teams を置いたディレクトリ>` は、変更前の版を一時ディレクトリに取り出して渡す。
 - `teams:check` の FAIL は直す。S6・S7 が「見ていない」の WARN なら、`config/teams/params/` が揃っていない。揃えてから進む。
 - `teams:diff` の表は PR に添える。「増」があれば、人のレビュー担当の承認が要る。
-- 配置は `mise run teams:deploy`（ビルドと検査が通らなければ配らない）。`mise run deploy:worker` は、チーム用の設定では配らずに止まる。
+- 配置は `mise run teams:deploy`（ビルドと検査が通らなければ配らない）。`mise run deploy:worker` は、チーム用の設定では配らずに止まる。`scripts/wrangler.sh` を直接呼ばない（ビルドも検査も通らずに配れてしまう）。
 - 先に、下流の mise の設定に `AWSBRIDGE_WRANGLER_CONFIG`（指定しないと上流の見本が使われる）、`AWSBRIDGE_WRANGLER_ENV`（名前つきの環境を使わないなら空文字）、`AWSBRIDGE_ISSUER` があることを確かめる。
 
 ## スタックの更新
@@ -83,7 +83,7 @@ aws cloudformation update-stack --stack-name <スタック名> \
 2. **email 方式の許可からも外す。** `/mcp` の Access のポリシーと、`AWSBRIDGE_ALLOWED_SUBJECTS`・`AWSBRIDGE_DEBUG_ALLOWED_SUBJECTS`（直したら、アカウントごとに `mise run deploy:aws`）。残っていると `/mcp` から入り続けられる。`*@example.com` のようなパターンは 1 人だけを外せないので、列挙に直すか Access 側で外す。
 3. ほかのチームにも入っていないか、全チームの一覧を確かめる。
 4. poweruser を使えた人なら、残した物（ジョブ、スケジュール、共有、ポリシーの書き換え）を CloudTrail で調べる（`SourceIdentity` が email）。
-5. すぐ止めたい疑いがあるときは「止める」へ。Worker への反映は通常は最長 5 分、Cloudflare の API が失敗し続けると最長 30 分。発行済みの認証情報は最長 15 分残る。
+5. すぐ止めたい疑いがあるときは「止める」へ。Worker への反映は通常は最長 5 分、Cloudflare の API が失敗し続けると最長 30 分。ポリシーを消すと、次の読み直しでチームの全員が止まる。発行済みの認証情報は最長 15 分残る。
 
 ## アカウントと用途の割り当てを変える
 

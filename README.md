@@ -675,7 +675,7 @@ Use `update-stack` afterwards. A parameter not written in the parameter file **g
 The Worker checks membership by reading the Access policy through the Cloudflare API. The API token for this has **read-only permission** (`Access: Apps and Policies Read` or `Access: Policies Read`), is limited to the account, and is created and registered by the downstream user (`mise run teams:secret ACCESS_POLICY_READ_TOKEN`; never write the value in a file or an argument). Do not share it with CI or a person's token.
 
 - With no token, no permission, or when membership cannot be confirmed, the request is refused (the check is never skipped).
-- The list is re-read on the first request more than 5 minutes after the previous attempt. After a failure it retries at 30-second intervals, and a previously successful list is used up to 30 minutes after it was read. When the API rejects the token (401 or 403), the previous list is not used either.
+- The list is re-read on the first request more than 5 minutes after the previous attempt. After a failure it retries at 30-second intervals, and a previously successful list is used up to 30 minutes after it was read. When the API rejects the token (401 or 403) or answers that the policy does not exist (404), the previous list is not used either.
 
 #### Removing a member
 
