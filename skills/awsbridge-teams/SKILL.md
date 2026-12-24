@@ -15,7 +15,7 @@ description: awsbridge のチーム方式（/t/<team>/mcp）の運用。チー�
 - デプロイ、`terraform apply`、スタックの作成と更新、secret の登録、停止と復旧は、**利用者の明示の指示があるときだけ**実行する。指示が無ければ、差分と流すコマンドを示して止まる。
 - email・アカウント ID・トークンは、公開する場所（PR の本文、ログの貼り付けなど）に書かない。トークンの値は、ファイルにも引数にも書かない。
 - 順番: 権限を**足すときは AWS が先**、Worker が後。**外すときは Worker が先**、AWS が後。
-- 停止中（`RelayStop` か `RevokeIssuedBefore` を使っている間）は、通常の手順を実行しない。パラメーターのファイルでの更新は、停止を解いてしまう。
+- 停止中（`RelayStop` か `RevokeIssuedBefore` を使っている間）は、通常の手順を実行しない。停止の値を書いていないパラメーターのファイルで更新すると、停止が解ける。
 
 ## 触る所
 
@@ -42,7 +42,7 @@ mise run teams:diff -- --base <変更前の config/teams を置いたディレ�
 - `<変更前の config/teams を置いたディレクトリ>` は、変更前の版を一時ディレクトリに取り出して渡す。
 - `teams:check` の FAIL は直す。S6・S7 が「見ていない」の WARN なら、`config/teams/params/` が揃っていない。揃えてから進む。
 - `teams:diff` の表は PR に添える。「増」があれば、人のレビュー担当の承認が要る。
-- 配置は `mise run teams:deploy`（ビルドと検査が通らなければ配らない）。`mise run deploy:worker` は使わない。
+- 配置は `mise run teams:deploy`（ビルドと検査が通らなければ配らない）。`mise run deploy:worker` は、チーム用の設定では配らずに止まる。
 - 先に、下流の mise の設定に `AWSBRIDGE_WRANGLER_CONFIG`（指定しないと上流の見本が使われる）、`AWSBRIDGE_WRANGLER_ENV`（名前つきの環境を使わないなら空文字）、`AWSBRIDGE_ISSUER` があることを確かめる。
 
 ## スタックの更新
@@ -90,6 +90,10 @@ aws cloudformation update-stack --stack-name <スタック名> \
 - 足す: （新しい組なら）そのアカウントの許可チームを足してスタックを更新 → `teams.json` の `grants` → 毎回の確認 → 配置。
 - 外す: `grants` を直して配置 → そのあとで許可チームから外してスタックを更新。`default` が指す割り当ては外せないので、先に `default` を変える。
 - 許可チームは空にできない（readonly）。
+
+## 流量の上限を変える
+
+`accounts.json` の `limits` を直して配置する。段階的に配置している間は、新旧の値のうち後から来た要求の値が効くので、**急いで下げるときは、段階的な配置に頼らず 100% で配る**（`mise run teams:deploy` の既定は 100%）。
 
 ## 用途を足す・変える
 
@@ -144,9 +148,10 @@ aws cloudformation update-stack --stack-name <スタック名> --use-previous-te
 
 `UsePreviousValue=true` を書かなかったパラメーターは既定値に戻るので、`describe-stacks` で全パラメーターを確かめて、1 つずつ書く。コンソールでは、既存のテンプレートを使う更新で、停止のパラメーターだけを変える。
 
-- 止まったことを確かめる（拒否される呼び出しと、CloudTrail）。
-- 復旧: 原因を直してから `RelayStop=none`。失効の時刻（`RevokeIssuedBefore`）は、残していても新しいセッションは通る想定（実物では未確認）。
+- 止めたらすぐ、`config/teams/params/<別名>.json` にも同じ `RelayStop` と `RevokeIssuedBefore` を書く（止めるのが先、ファイルは後）。ファイルでの更新で停止が解けるのを防ぎ、下の検査で比べるため。
+- 止まったことを確かめる: 拒否される呼び出し、CloudTrail、`teams:collect` と `teams:check -- --snapshot`。A10 の FAIL は、頼んだ停止が実現していない。A10 の WARN（`UPDATE_ROLLBACK_COMPLETE`）は、最後の更新が失敗して巻き戻っている。次の更新が成功するまで出る。
+- 復旧: 原因を直してから `RelayStop=none`。ファイルの値も戻す。失効の時刻（`RevokeIssuedBefore`）は、残していても新しいセッションは通る想定（実物では未確認）。
 
 ## 最後に
 
-`mise run teams:check` が FAIL 0 で終わることを確かめ、流した手順、確かめた結果、未確認の点を報告する。実状態まで見るとき（実物では未確認）は、`mise run teams:collect -- --aws --region <リージョン> --access --worker`（アカウントが複数なら `--profile <別名>=<プロファイル>` を全部の別名に。CloudFormation は指定したリージョンだけを読むので、スタックのあるリージョンを `--region` で渡す。Cloudflare の分は読み取り権限の `CLOUDFLARE_API_TOKEN`）のあとに `mise run teams:check -- --snapshot .teams-snapshot`。`.teams-snapshot/` には email とアカウント ID が入るので、共有しない。
+`mise run teams:check` が FAIL 0 で終わることを確かめ、流した手順、確かめた結果、未確認の点を報告する。実状態まで見るとき（実物では未確認）は、`mise run teams:collect -- --aws --region <リージョン> --access --worker`（アカウントが複数なら `--profile <別名>=<プロファイル>` を全部の別名に。CloudFormation は指定したリージョンだけを読むので、スタックのあるリージョンを `--region` で渡す。email 方式のスタックが別のリージョンなら、それも足す。足さないと A9 が FAIL。Cloudflare の分は読み取り権限の `CLOUDFLARE_API_TOKEN`）のあとに `mise run teams:check -- --snapshot .teams-snapshot`。`.teams-snapshot/` には email とアカウント ID が入るので、共有しない。

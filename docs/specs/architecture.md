@@ -333,7 +333,7 @@ STS の `invalid_token` を 401 ではなく 502 `upstream_auth_failed` にし�
 | 段 | 呼び出し | 寿命 | キャッシュ |
 |---|---|---|---|
 | 1. 中継ロール | `AssumeRoleWithWebIdentity`（readonly と poweruser で別の audience） | 900 秒 | isolate 内（残り 300 秒で取り直す） |
-| 2. チーム用ロール | `AssumeRole`。`SourceIdentity` = email、タグ `awsbridge_team`、セッション名 `awsbridge-<team>-<発行の番号>` | 900 秒 | 1 の呼び出しの中だけで使う |
+| 2. チーム用ロール | `AssumeRole`。`SourceIdentity` = email、タグ `awsbridge_team`、セッション名 `awsbridge-<team>-<発行の番号>` | 900 秒 | isolate 内（利用者・チーム・ロールごと。残りが readonly は 330 秒、poweruser は用途の期間 + 30 秒を下回ったら取り直す） |
 | 3. 用途で絞る | `sts:GetScopedCredentials`（用途のセッションポリシー） | readonly は 300〜600 秒、poweruser は用途ごとに 600 秒まで | readonly だけ（残り 120 秒で取り直す）。poweruser はしない |
 
 - チーム用ロールはアカウントごとに readonly（`ReadOnlyAccess`）と、任意の poweruser（`PowerUserAccess`）の 2 つ。用途を足すのは Worker の設定だけで、ロールは増やさない。ロールが上限で、用途のポリシーはその中を絞る。
@@ -374,7 +374,10 @@ email 方式の表に加えて、JSON-RPC の要求に -32050（チームのメ�
 - `GetScopedCredentials` で絞った認証情報で、AWS MCP の各ツールが動くこと
 - Access のポリシーを読んだ結果の形と、変更が反映される速さ。読み取り権限のトークンで足りること
 - パスを絞った Access のアプリと、MCP Portal からの利用者ごとの接続
+- 別の Worker・Preview・別の種類の audience のトークンが、信頼ポリシーで拒否されること
+- email 方式のスタックの隣に新しいスタックを作っても、既存の IAM に差が出ないこと
 - 停止と失効の効き方（スタックの更新の途中の失敗を含む）
+- 消した Worker の ID が再利用されないこと（Worker を消す止め方の前提）
 - `oidc_tokens` と Durable Object を持つ Worker の、2 回目以降の配置の経路
 
 ## テスト方針

@@ -534,7 +534,7 @@ MCP クライアント ─▶ MCP Portal ─▶ Access（チームごとのア�
 #### aws_profile と用途
 
 - 形は `<アカウントの別名>_<用途>` です（例 `prod-app_readonly`、`prod-app_athena-query`）。別名と用途は、それぞれ `[a-z0-9-]` の 24 文字までです。
-- 省略すると、チームの既定（`default`。必ず `_readonly`）を使います。無効な名前・割り当ての無い名前は、どのツールでも拒否します。既定には落としません。一覧は `list_aws_profiles` で返します（アカウント ID と ARN は含めません）。
+- 省略すると、チームの既定（`default`。必ず `_readonly`）を使います。無効な名前・割り当ての無い名前は、`list_aws_profiles` 以外のどのツールでも拒否し、既定には落としません。`list_aws_profiles` は `aws_profile` を見ずに一覧を返します（アカウント ID と ARN は含めません）。
 - `readonly` は固定で、チーム用ロール readonly（`ReadOnlyAccess`）を使います。ほかの用途は `config/teams/profiles/<用途>.json` で定義し、poweruser のロール（`PowerUserAccess`）の認証情報を、その用途のセッションポリシーで絞ります。見本は [`config/teams.example/profiles/`](config/teams.example/profiles/) の 5 つです。
 - どちらのロールにも、テンプレートの明示の Deny が付きます（AWS MCP を通らない呼び出し、awsbridge 自身の IAM とスタックの変更、ロールの連鎖、身元を増やす操作、秘密値の読み書き、取り消せない購入、KMS の鍵の破壊など）。Deny は下限であって境界ではありません。poweruser は、書き換えられる計算資源を通して、既存のロールの権限に届きます。
 - 流量制御は、アカウントの別名ごとです（既定は毎秒 5 件、同時 40、チームごとに 30、利用者ごとに 10。`accounts.json` の `limits` で変えます）。超えると 429 と `Retry-After` を返します。`/mcp` は通しません。同じアカウントを両方の方式で使うと、合計が AWS MCP の上限に近づきます。
@@ -580,7 +580,7 @@ MCP クライアント ─▶ MCP Portal ─▶ Access（チームごとのア�
 - **poweruser の用途をどのチームにも与えていない間は、`RELAY_TOKEN_POWERUSER` を書きません。** 余分なバインディングは `teams:check` が FAIL にします。与えるときに足します。
 - `/mcp` を使わない Worker は、`awsbridge:profiles` に中身が `{}` の JSON を指せます。
 - 同じ Worker で `/mcp` も使うなら、その Worker の secret（`mise run secrets`）は引き続き要ります。
-- **この形の Worker は `mise run teams:deploy` で配ります。** `mise run deploy:worker` は、チームの設定のビルドも検査もしません。
+- **この形の Worker は `mise run teams:deploy` で配ります。** `mise run deploy:worker` は、チーム用の設定（`alias` に `awsbridge:teams` がある）では、配らずに終了コード 2 で止まります。
 - **どの設定ファイルを使うかを、下流の mise の設定で必ず指定します。** 指定しないと、`teams:check` と `teams:deploy` は上流の見本 `wrangler.team.jsonc` を使います。名前つきの環境を書かない上の形では、`AWSBRIDGE_WRANGLER_ENV` を空文字にします（未設定だと `dev`）。`AWSBRIDGE_ISSUER` は issuer のホストの URL です。
   ```toml
   [env]
@@ -627,7 +627,7 @@ MCP クライアント ─▶ MCP Portal ─▶ Access（チームごとのア�
 
 - `mise run teams:check`: 設定・生成物・wrangler の設定・テンプレートを突き合わせる静的な検査です。AWS と Cloudflare は呼びません。終了コードは 0 = FAIL なし、1 = FAIL あり、2 = 入力が無いか読めないなど。オプションは `--dir`・`--wrangler`・`--template`・`--params`・`--snapshot`・`--json` です（タスクの引数は `--` の後に書きます）。
 - **`config/teams/params/` を置かないと、PassRole の ARN（S6）と許可チーム（S7）の突き合わせは行いません**（WARN が出るだけで、終了コードは 0 です）。テンプレートの許可チームが割り当てと違っても、気づけません。
-- **実際の状態を見る（実物では未確認）**: `mise run teams:collect` が、IAM・CloudFormation（`--aws`。アカウントが複数あるときは、全部の別名に `--profile <別名>=<AWS CLI のプロファイル>`。CloudFormation は指定したリージョンしか読まないので、スタックのあるリージョンを `--region <リージョン>` で渡します）、Access のアプリとポリシー（`--access`）、配置済みの Worker（`--worker`）を読み取りだけで集め、`.teams-snapshot/` に保存します。`--access` と `--worker` は、読み取り権限の API トークンを環境変数 `CLOUDFLARE_API_TOKEN` で渡します。続けて `mise run teams:check -- --snapshot .teams-snapshot` で突き合わせます。**保存物には email とアカウント ID が入ります**（`.teams-snapshot/` は gitignore 済み。共有や添付をしないでください）。
+- **実際の状態を見る（実物では未確認）**: `mise run teams:collect` が、IAM・CloudFormation（`--aws`。アカウントが複数あるときは、全部の別名に `--profile <別名>=<AWS CLI のプロファイル>`。CloudFormation は指定したリージョンしか読まないので、スタックのあるリージョンを `--region <リージョン>` で渡します。email 方式のスタックが別のリージョンなら、それも足します）、Access のアプリとポリシー（`--access`）、配置済みの Worker（`--worker`）を読み取りだけで集め、`.teams-snapshot/` に保存します。`--access` と `--worker` は、読み取り権限の API トークンを環境変数 `CLOUDFLARE_API_TOKEN` で渡します。続けて `mise run teams:check -- --snapshot .teams-snapshot` で突き合わせます。**保存物には email とアカウント ID が入ります**（`.teams-snapshot/` は gitignore 済み。共有や添付をしないでください）。
   ```
   mise run teams:collect -- --aws --profile prod-app=<プロファイル> --profile stg-web=<プロファイル> --region <リージョン> --access --worker
   mise run teams:check -- --snapshot .teams-snapshot
@@ -706,7 +706,7 @@ aws cloudformation create-stack --stack-name awsbridge-team \
 - **`RelayStop`**: `readonly`・`poweruser` はその種類のチーム用ロールだけに全拒否を付けます。`chain` は中継ロールとすべてのチーム用ロールに全拒否を付け、OIDC プロバイダーを消します。**このスタックの外のロールには届きません。** IAM の改変や、知らないロールの疑いがあるときは `chain` を使います。
 - **`RevokeIssuedBefore`**: その時刻より前に発行したセッションを、すべての種類で拒否します。
 - **停止のときは、停止のパラメーターだけを変えます**（種類の停止は `RelayStop` だけ）。ほかの更新を混ぜると、失敗したときに全拒否ごと巻き戻ります。いまのテンプレートを使う更新（コンソールの既存のテンプレートを使う更新、CLI の `update-stack --use-previous-template`）で、ほかのパラメーターは前の値を使います（CLI では、変えないパラメーターすべてに `UsePreviousValue=true` を付けます。付けないと既定値に戻ります）。
-- 停止中は、パラメーターのファイルでの通常の更新をしないでください。`RelayStop` と `RevokeIssuedBefore` が既定に戻り、停止が解けます。
+- 止めたらすぐ、`config/teams/params/<別名>.json` にも同じ `RelayStop` と `RevokeIssuedBefore` を書きます（止めるのが先、ファイルは後）。書かないままファイルで更新すると、既定に戻って停止が解けます。`teams:check -- --snapshot` は、ファイルの値と実際の値の違いを FAIL にし、更新が巻き戻っているとき（`UPDATE_ROLLBACK_COMPLETE`）は WARN を出します。
 - 復旧は、`RelayStop=none` に戻します。`RevokeIssuedBefore` は残していても、その時刻より後のセッションは通る想定です（実物では未確認）。
 
 ## 鍵の差し替え
