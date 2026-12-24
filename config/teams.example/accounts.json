@@ -1,0 +1,35 @@
+{
+  "prod-app": {
+    "accountId": "111122223333",
+    "accountRole": "member",
+    "enablePowerUser": true,
+    "targetRegion": "ap-northeast-1",
+    "limits": { "ratePerSecond": 4 },
+    "values": {
+      "LOGS_KMS_KEY_ARNS": [
+        "arn:aws:kms:ap-northeast-1:111122223333:key/11112222-3333-4444-5555-666677778888"
+      ],
+      "TRANSCRIBE_INPUT_OBJECT_ARNS": ["arn:aws:s3:::example-transcribe-input/*"],
+      "BEDROCK_JOB_ROLE_ARNS": [
+        "arn:aws:iam::111122223333:role/awsbridge-bedrock-job-role-1",
+        "arn:aws:iam::111122223333:role/awsbridge-bedrock-job-role-2"
+      ],
+      "ECS_TASK_ROLE_ARNS": [
+        "arn:aws:iam::111122223333:role/awsbridge-ecs-task-role-1",
+        "arn:aws:iam::111122223333:role/awsbridge-ecs-task-role-2"
+      ],
+      "ATHENA_RESULT_BUCKET": "example-athena-results",
+      "ATHENA_DATA_BUCKET_ARNS": ["arn:aws:s3:::example-data"],
+      "ATHENA_DATA_OBJECT_ARNS": ["arn:aws:s3:::example-data/tables/*"],
+      "ATHENA_DATA_KMS_KEY_ARNS": [
+        "arn:aws:kms:ap-northeast-1:111122223333:key/22223333-4444-5555-6666-777788889999"
+      ]
+    }
+  },
+  "stg-web": {
+    "accountId": "444455556666",
+    "accountRole": "member",
+    "enablePowerUser": false,
+    "values": {}
+  }
+}

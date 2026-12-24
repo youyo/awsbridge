@@ -13,7 +13,7 @@ afterAll(() => {
 });
 
 describe("未実装の teams の CLI", () => {
-  it.each(["build", "check", "diff", "collect"])(
+  it.each(["check", "diff", "collect"])(
     "scripts/teams/%s.ts は未実装と出して終了コード 2",
     (name) => {
       const r = spawnSync(join(root, "node_modules/.bin/tsx"), [`scripts/teams/${name}.ts`], {
@@ -25,6 +25,23 @@ describe("未実装の teams の CLI", () => {
       expect(r.stdout).toBe("");
     },
   );
+});
+
+describe("scripts/teams/build.ts", () => {
+  it("設定が無ければ 0 以外で終わり、生成物を書かない", () => {
+    const dir = mkdtempSync(join(tmpdir(), "awsbridge-teams-build-"));
+    tmpDirs.push(dir);
+    const out = join(dir, "teams.generated.json");
+    const r = spawnSync(
+      join(root, "node_modules/.bin/tsx"),
+      ["scripts/teams/build.ts", "--dir", join(dir, "teams"), "--out", out],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("teams:build 失敗");
+    expect(r.stdout).toBe("");
+    expect(() => readFileSync(out)).toThrow();
+  });
 });
 
 describe("mise.toml の teams のタスク", () => {

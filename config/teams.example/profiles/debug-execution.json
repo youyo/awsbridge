@@ -1,0 +1,74 @@
+{
+  "name": "debug-execution",
+  "role": "poweruser",
+  "description": "コマンド・関数・タスク・ワークフローを実行する",
+  "durationSeconds": 600,
+  "flags": {
+    "execute": true,
+    "delete": false,
+    "cost": true,
+    "externalShare": false,
+    "persistence": true
+  },
+  "accountValues": {
+    "ECS_TASK_ROLE_ARNS": "omitStatement"
+  },
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "ssm:SendCommand",
+          "ssm:GetCommandInvocation",
+          "ssm:StartSession",
+          "ssm:ResumeSession",
+          "ssm:TerminateSession",
+          "ec2-instance-connect:SendSSHPublicKey",
+          "ecs:ExecuteCommand",
+          "ecs:RunTask",
+          "lambda:InvokeFunction",
+          "states:StartExecution",
+          "sqs:SendMessage",
+          "sns:Publish",
+          "rds-db:connect",
+          "states:RedriveExecution",
+          "states:StartSyncExecution",
+          "bedrock:InvokeAgent",
+          "lambda:InvokeFunctionUrl",
+          "glue:StartCrawler",
+          "glue:StartWorkflowRun",
+          "ssm:StartAutomationExecution",
+          "events:StartReplay",
+          "events:PutEvents",
+          "codepipeline:RetryStageExecution",
+          "sqs:GetQueueUrl",
+          "states:DescribeExecution",
+          "states:GetExecutionHistory",
+          "ssm:GetAutomationExecution",
+          "glue:GetWorkflowRun",
+          "codepipeline:GetPipelineState",
+          "ecs:DescribeTasks",
+          "events:DescribeReplay",
+          "ssm:DescribeInstanceInformation",
+          "ecs:ListTasks",
+          "ecs:DescribeTaskDefinition",
+          "glue:GetCrawler",
+          "lambda:GetFunction",
+          "ec2:DescribeInstances"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["iam:PassRole"],
+        "Resource": ["${ECS_TASK_ROLE_ARNS}"],
+        "Condition": {
+          "StringEquals": {
+            "iam:PassedToService": "ecs-tasks.amazonaws.com"
+          }
+        }
+      }
+    ]
+  }
+}

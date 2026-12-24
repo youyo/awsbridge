@@ -1,0 +1,36 @@
+{
+  "teams": {
+    "team-a": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "00000000-0000-4000-8000-0000000000a1",
+        "aud": "example-access-aud-team-a",
+        "policyId": "00000000-0000-4000-8000-0000000000a2"
+      },
+      "default": "prod-app_readonly",
+      "grants": {
+        "prod-app": [
+          "readonly",
+          "debug-investigation",
+          "debug-operations",
+          "debug-cost-incurring",
+          "debug-execution",
+          "athena-query"
+        ],
+        "stg-web": ["readonly"]
+      },
+      "emailOverlapAccepted": { "reason": "email 方式から移行中" }
+    },
+    "team-b": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "00000000-0000-4000-8000-0000000000b1",
+        "aud": "example-access-aud-team-b",
+        "policyId": "00000000-0000-4000-8000-0000000000b2"
+      },
+      "default": "stg-web_readonly",
+      "grants": { "stg-web": ["readonly"] }
+    }
+  },
+  "retiredTeamIds": ["team-old"]
+}

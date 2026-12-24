@@ -1,0 +1,61 @@
+{
+  "name": "debug-investigation",
+  "role": "poweruser",
+  "description": "ログ・トレース・証跡・構成を調べる",
+  "durationSeconds": 300,
+  "flags": {
+    "execute": false,
+    "delete": false,
+    "cost": true,
+    "externalShare": false,
+    "persistence": false
+  },
+  "accountValues": {
+    "LOGS_KMS_KEY_ARNS": "omitStatement"
+  },
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "logs:StartQuery",
+          "logs:StopQuery",
+          "logs:GetQueryResults",
+          "logs:FilterLogEvents",
+          "logs:GetLogEvents",
+          "logs:GetLogRecord",
+          "logs:StartLiveTail",
+          "xray:GetTraceSummaries",
+          "xray:BatchGetTraces",
+          "xray:GetInsightSummaries",
+          "cloudtrail:LookupEvents",
+          "cloudtrail:StartQuery",
+          "cloudtrail:GetQueryResults",
+          "ec2:GetConsoleOutput",
+          "ec2:GetConsoleScreenshot",
+          "config:SelectResourceConfig",
+          "config:GetResourceConfigHistory",
+          "logs:DescribeLogGroups",
+          "logs:DescribeLogStreams",
+          "logs:DescribeQueries",
+          "cloudtrail:DescribeQuery",
+          "cloudtrail:ListEventDataStores",
+          "cloudtrail:GetEventDataStore",
+          "ec2:DescribeInstances"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["kms:Decrypt", "kms:DescribeKey"],
+        "Resource": ["${LOGS_KMS_KEY_ARNS}"],
+        "Condition": {
+          "StringLike": {
+            "kms:ViaService": "logs.*.amazonaws.com"
+          }
+        }
+      }
+    ]
+  }
+}

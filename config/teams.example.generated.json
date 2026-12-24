@@ -1,0 +1,120 @@
+{
+  "formatVersion": 1,
+  "accounts": {
+    "prod-app": {
+      "relayRoleArn": "arn:aws:iam::111122223333:role/awsbridge/awsbridge-relay",
+      "roleArns": {
+        "readonly": "arn:aws:iam::111122223333:role/awsbridge/awsbridge-team-readonly",
+        "poweruser": "arn:aws:iam::111122223333:role/awsbridge/awsbridge-team-poweruser"
+      },
+      "targetRegion": "ap-northeast-1",
+      "limits": {
+        "ratePerSecond": 4,
+        "burst": 5,
+        "concurrency": 40,
+        "perTeamConcurrency": 30,
+        "perUserConcurrency": 10,
+        "queueMax": 20,
+        "queueWaitMs": 2000
+      }
+    },
+    "stg-web": {
+      "relayRoleArn": "arn:aws:iam::444455556666:role/awsbridge/awsbridge-relay",
+      "roleArns": {
+        "readonly": "arn:aws:iam::444455556666:role/awsbridge/awsbridge-team-readonly"
+      },
+      "limits": {
+        "ratePerSecond": 5,
+        "burst": 5,
+        "concurrency": 40,
+        "perTeamConcurrency": 30,
+        "perUserConcurrency": 10,
+        "queueMax": 20,
+        "queueWaitMs": 2000
+      }
+    }
+  },
+  "profiles": {
+    "athena-query": {
+      "role": "poweruser",
+      "description": "Athena のクエリを実行し、結果を指定のバケットに書く",
+      "durationSeconds": 600,
+      "flags": ["cost"],
+      "policies": {
+        "prod-app": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"athena:StartQueryExecution\",\"athena:StopQueryExecution\",\"athena:GetQueryExecution\",\"athena:GetQueryResults\",\"athena:GetQueryResultsStream\",\"athena:GetWorkGroup\",\"glue:GetCatalog\",\"glue:GetDatabase\",\"glue:GetTable\",\"glue:GetPartition\",\"glue:GetPartitions\",\"glue:BatchGetPartition\"],\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Resource\":[\"arn:aws:s3:::example-data\",\"arn:aws:s3:::example-data/tables/*\",\"arn:aws:s3:::example-athena-results\",\"arn:aws:s3:::example-athena-results/*\"]},{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\",\"s3:ListBucketMultipartUploads\"],\"Resource\":[\"arn:aws:s3:::example-athena-results\",\"arn:aws:s3:::example-athena-results/*\"]},{\"Effect\":\"Allow\",\"Action\":[\"kms:Decrypt\",\"kms:GenerateDataKey\"],\"Resource\":[\"arn:aws:kms:ap-northeast-1:111122223333:key/22223333-4444-5555-6666-777788889999\"],\"Condition\":{\"StringLike\":{\"kms:ViaService\":\"s3.*.amazonaws.com\"}}},{\"Sid\":\"DenyOutsideAwsMcpChild\",\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":{\"aws:CalledViaAWSMCP\":\"aws-mcp.amazonaws.com\"}}}]}"
+      }
+    },
+    "debug-cost-incurring": {
+      "role": "poweruser",
+      "description": "モデルの呼び出し・ジョブ・スナップショットなど費用のかかる操作",
+      "durationSeconds": 600,
+      "flags": ["cost", "persistence"],
+      "policies": {
+        "prod-app": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"bedrock:InvokeModel\",\"bedrock:InvokeModelWithResponseStream\",\"bedrock:ApplyGuardrail\",\"bedrock:RetrieveAndGenerate\",\"sagemaker:InvokeEndpoint\",\"sagemaker:InvokeEndpointAsync\",\"rds:CreateDBSnapshot\",\"rds:CreateDBClusterSnapshot\",\"ec2:CreateSnapshot\",\"lambda:PutProvisionedConcurrencyConfig\",\"bedrock:OptimizePrompt\",\"bedrock:CreateEvaluationJob\",\"bedrock:StopEvaluationJob\",\"bedrock:CreateAdvancedPromptOptimizationJob\",\"bedrock:StopAdvancedPromptOptimizationJob\",\"bedrock:CreateModelInvocationJob\",\"bedrock:StopModelInvocationJob\",\"transcribe:StartTranscriptionJob\",\"bedrock:Retrieve\",\"bedrock:GetEvaluationJob\",\"bedrock:GetModelInvocationJob\",\"bedrock:GetAdvancedPromptOptimizationJob\",\"transcribe:GetTranscriptionJob\",\"ec2:DescribeSnapshots\",\"rds:DescribeDBSnapshots\",\"rds:DescribeDBClusterSnapshots\",\"lambda:GetProvisionedConcurrencyConfig\",\"bedrock:ListFoundationModels\",\"bedrock:ListInferenceProfiles\",\"sagemaker:DescribeEndpoint\"],\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\"],\"Resource\":[\"arn:aws:s3:::example-transcribe-input/*\"]},{\"Effect\":\"Allow\",\"Action\":[\"iam:PassRole\"],\"Resource\":[\"arn:aws:iam::111122223333:role/awsbridge-bedrock-job-role-1\",\"arn:aws:iam::111122223333:role/awsbridge-bedrock-job-role-2\"],\"Condition\":{\"StringEquals\":{\"iam:PassedToService\":\"bedrock.amazonaws.com\"}}},{\"Sid\":\"DenyOutsideAwsMcpChild\",\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":{\"aws:CalledViaAWSMCP\":\"aws-mcp.amazonaws.com\"}}}]}"
+      }
+    },
+    "debug-execution": {
+      "role": "poweruser",
+      "description": "コマンド・関数・タスク・ワークフローを実行する",
+      "durationSeconds": 600,
+      "flags": ["execute", "cost", "persistence"],
+      "policies": {
+        "prod-app": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"ssm:SendCommand\",\"ssm:GetCommandInvocation\",\"ssm:StartSession\",\"ssm:ResumeSession\",\"ssm:TerminateSession\",\"ec2-instance-connect:SendSSHPublicKey\",\"ecs:ExecuteCommand\",\"ecs:RunTask\",\"lambda:InvokeFunction\",\"states:StartExecution\",\"sqs:SendMessage\",\"sns:Publish\",\"rds-db:connect\",\"states:RedriveExecution\",\"states:StartSyncExecution\",\"bedrock:InvokeAgent\",\"lambda:InvokeFunctionUrl\",\"glue:StartCrawler\",\"glue:StartWorkflowRun\",\"ssm:StartAutomationExecution\",\"events:StartReplay\",\"events:PutEvents\",\"codepipeline:RetryStageExecution\",\"sqs:GetQueueUrl\",\"states:DescribeExecution\",\"states:GetExecutionHistory\",\"ssm:GetAutomationExecution\",\"glue:GetWorkflowRun\",\"codepipeline:GetPipelineState\",\"ecs:DescribeTasks\",\"events:DescribeReplay\",\"ssm:DescribeInstanceInformation\",\"ecs:ListTasks\",\"ecs:DescribeTaskDefinition\",\"glue:GetCrawler\",\"lambda:GetFunction\",\"ec2:DescribeInstances\"],\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":[\"iam:PassRole\"],\"Resource\":[\"arn:aws:iam::111122223333:role/awsbridge-ecs-task-role-1\",\"arn:aws:iam::111122223333:role/awsbridge-ecs-task-role-2\"],\"Condition\":{\"StringEquals\":{\"iam:PassedToService\":\"ecs-tasks.amazonaws.com\"}}},{\"Sid\":\"DenyOutsideAwsMcpChild\",\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":{\"aws:CalledViaAWSMCP\":\"aws-mcp.amazonaws.com\"}}}]}"
+      }
+    },
+    "debug-investigation": {
+      "role": "poweruser",
+      "description": "ログ・トレース・証跡・構成を調べる",
+      "durationSeconds": 300,
+      "flags": ["cost"],
+      "policies": {
+        "prod-app": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"logs:StartQuery\",\"logs:StopQuery\",\"logs:GetQueryResults\",\"logs:FilterLogEvents\",\"logs:GetLogEvents\",\"logs:GetLogRecord\",\"logs:StartLiveTail\",\"xray:GetTraceSummaries\",\"xray:BatchGetTraces\",\"xray:GetInsightSummaries\",\"cloudtrail:LookupEvents\",\"cloudtrail:StartQuery\",\"cloudtrail:GetQueryResults\",\"ec2:GetConsoleOutput\",\"ec2:GetConsoleScreenshot\",\"config:SelectResourceConfig\",\"config:GetResourceConfigHistory\",\"logs:DescribeLogGroups\",\"logs:DescribeLogStreams\",\"logs:DescribeQueries\",\"cloudtrail:DescribeQuery\",\"cloudtrail:ListEventDataStores\",\"cloudtrail:GetEventDataStore\",\"ec2:DescribeInstances\"],\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":[\"kms:Decrypt\",\"kms:DescribeKey\"],\"Resource\":[\"arn:aws:kms:ap-northeast-1:111122223333:key/11112222-3333-4444-5555-666677778888\"],\"Condition\":{\"StringLike\":{\"kms:ViaService\":\"logs.*.amazonaws.com\"}}},{\"Sid\":\"DenyOutsideAwsMcpChild\",\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":{\"aws:CalledViaAWSMCP\":\"aws-mcp.amazonaws.com\"}}}]}"
+      }
+    },
+    "debug-operations": {
+      "role": "poweruser",
+      "description": "再起動・停止・切り替えなどの運用操作",
+      "durationSeconds": 300,
+      "flags": ["execute", "persistence"],
+      "policies": {
+        "prod-app": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"ecs:UpdateService\",\"ecs:StopTask\",\"ec2:RebootInstances\",\"ec2:StartInstances\",\"ec2:StopInstances\",\"lambda:PutFunctionConcurrency\",\"autoscaling:SetDesiredCapacity\",\"rds:RebootDBInstance\",\"elasticache:RebootCacheCluster\",\"cloudfront:CreateInvalidation\",\"bedrock:StartIngestionJob\",\"bedrock:StopIngestionJob\",\"states:StopExecution\",\"glue:BatchStopJobRun\",\"glue:StopCrawler\",\"codebuild:RetryBuild\",\"codebuild:StopBuild\",\"autoscaling:SuspendProcesses\",\"autoscaling:ResumeProcesses\",\"rds:FailoverDBCluster\",\"rds:RebootDBCluster\",\"elasticache:TestFailover\",\"elasticbeanstalk:RestartAppServer\",\"cloudwatch:DisableAlarmActions\",\"cloudwatch:EnableAlarmActions\",\"events:EnableRule\",\"events:DisableRule\",\"events:CancelReplay\",\"autoscaling:SetInstanceHealth\",\"autoscaling:EnterStandby\",\"autoscaling:ExitStandby\",\"rds:StartDBInstance\",\"rds:StopDBInstance\",\"rds:StartDBCluster\",\"rds:StopDBCluster\",\"ssm:StopAutomationExecution\",\"batch:CancelJob\",\"codepipeline:StopPipelineExecution\",\"ecs:DescribeServices\",\"ecs:DescribeTasks\",\"ec2:DescribeInstances\",\"ec2:DescribeInstanceStatus\",\"lambda:GetFunctionConcurrency\",\"autoscaling:DescribeAutoScalingGroups\",\"rds:DescribeDBInstances\",\"rds:DescribeDBClusters\",\"elasticache:DescribeCacheClusters\",\"cloudfront:GetInvalidation\",\"bedrock:GetIngestionJob\",\"glue:GetJobRun\",\"glue:GetCrawler\",\"codebuild:BatchGetBuilds\",\"cloudwatch:DescribeAlarms\",\"events:DescribeRule\",\"ssm:GetAutomationExecution\",\"batch:DescribeJobs\",\"codepipeline:GetPipelineState\",\"states:DescribeExecution\"],\"Resource\":\"*\"},{\"Sid\":\"DenyOutsideAwsMcpChild\",\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\",\"Condition\":{\"StringNotEquals\":{\"aws:CalledViaAWSMCP\":\"aws-mcp.amazonaws.com\"}}}]}"
+      }
+    }
+  },
+  "teams": {
+    "team-a": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "00000000-0000-4000-8000-0000000000a1",
+        "aud": "example-access-aud-team-a",
+        "policyId": "00000000-0000-4000-8000-0000000000a2"
+      },
+      "configVersion": "1a9c5b2f921ef77d397df5204f6faaa3bfa49f039f11e3b624cd64cc55fefdcb",
+      "default": "prod-app_readonly",
+      "grants": {
+        "prod-app": [
+          "readonly",
+          "debug-investigation",
+          "debug-operations",
+          "debug-cost-incurring",
+          "debug-execution",
+          "athena-query"
+        ],
+        "stg-web": ["readonly"]
+      }
+    },
+    "team-b": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "00000000-0000-4000-8000-0000000000b1",
+        "aud": "example-access-aud-team-b",
+        "policyId": "00000000-0000-4000-8000-0000000000b2"
+      },
+      "configVersion": "03f9728ff987e59ff31f2ce9fe7659c519bbf8f22179cccbd7700880ad94a2ba",
+      "default": "stg-web_readonly",
+      "grants": {
+        "stg-web": ["readonly"]
+      }
+    }
+  }
+}

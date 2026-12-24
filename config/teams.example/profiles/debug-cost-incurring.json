@@ -1,0 +1,73 @@
+{
+  "name": "debug-cost-incurring",
+  "role": "poweruser",
+  "description": "モデルの呼び出し・ジョブ・スナップショットなど費用のかかる操作",
+  "durationSeconds": 600,
+  "flags": {
+    "execute": false,
+    "delete": false,
+    "cost": true,
+    "externalShare": false,
+    "persistence": true
+  },
+  "accountValues": {
+    "TRANSCRIBE_INPUT_OBJECT_ARNS": "omitStatement",
+    "BEDROCK_JOB_ROLE_ARNS": "omitStatement"
+  },
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:ApplyGuardrail",
+          "bedrock:RetrieveAndGenerate",
+          "sagemaker:InvokeEndpoint",
+          "sagemaker:InvokeEndpointAsync",
+          "rds:CreateDBSnapshot",
+          "rds:CreateDBClusterSnapshot",
+          "ec2:CreateSnapshot",
+          "lambda:PutProvisionedConcurrencyConfig",
+          "bedrock:OptimizePrompt",
+          "bedrock:CreateEvaluationJob",
+          "bedrock:StopEvaluationJob",
+          "bedrock:CreateAdvancedPromptOptimizationJob",
+          "bedrock:StopAdvancedPromptOptimizationJob",
+          "bedrock:CreateModelInvocationJob",
+          "bedrock:StopModelInvocationJob",
+          "transcribe:StartTranscriptionJob",
+          "bedrock:Retrieve",
+          "bedrock:GetEvaluationJob",
+          "bedrock:GetModelInvocationJob",
+          "bedrock:GetAdvancedPromptOptimizationJob",
+          "transcribe:GetTranscriptionJob",
+          "ec2:DescribeSnapshots",
+          "rds:DescribeDBSnapshots",
+          "rds:DescribeDBClusterSnapshots",
+          "lambda:GetProvisionedConcurrencyConfig",
+          "bedrock:ListFoundationModels",
+          "bedrock:ListInferenceProfiles",
+          "sagemaker:DescribeEndpoint"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:GetObject"],
+        "Resource": ["${TRANSCRIBE_INPUT_OBJECT_ARNS}"]
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["iam:PassRole"],
+        "Resource": ["${BEDROCK_JOB_ROLE_ARNS}"],
+        "Condition": {
+          "StringEquals": {
+            "iam:PassedToService": "bedrock.amazonaws.com"
+          }
+        }
+      }
+    ]
+  }
+}

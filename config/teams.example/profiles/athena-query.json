@@ -1,0 +1,75 @@
+{
+  "name": "athena-query",
+  "role": "poweruser",
+  "description": "Athena のクエリを実行し、結果を指定のバケットに書く",
+  "durationSeconds": 600,
+  "flags": {
+    "execute": false,
+    "delete": false,
+    "cost": true,
+    "externalShare": false,
+    "persistence": false
+  },
+  "accountValues": {
+    "ATHENA_RESULT_BUCKET": "fail",
+    "ATHENA_DATA_BUCKET_ARNS": "fail",
+    "ATHENA_DATA_OBJECT_ARNS": "fail",
+    "ATHENA_DATA_KMS_KEY_ARNS": "omitStatement"
+  },
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "athena:StartQueryExecution",
+          "athena:StopQueryExecution",
+          "athena:GetQueryExecution",
+          "athena:GetQueryResults",
+          "athena:GetQueryResultsStream",
+          "athena:GetWorkGroup",
+          "glue:GetCatalog",
+          "glue:GetDatabase",
+          "glue:GetTable",
+          "glue:GetPartition",
+          "glue:GetPartitions",
+          "glue:BatchGetPartition"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+        "Resource": [
+          "${ATHENA_DATA_BUCKET_ARNS}",
+          "${ATHENA_DATA_OBJECT_ARNS}",
+          "arn:aws:s3:::${ATHENA_RESULT_BUCKET}",
+          "arn:aws:s3:::${ATHENA_RESULT_BUCKET}/*"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "s3:PutObject",
+          "s3:AbortMultipartUpload",
+          "s3:ListMultipartUploadParts",
+          "s3:ListBucketMultipartUploads"
+        ],
+        "Resource": [
+          "arn:aws:s3:::${ATHENA_RESULT_BUCKET}",
+          "arn:aws:s3:::${ATHENA_RESULT_BUCKET}/*"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+        "Resource": ["${ATHENA_DATA_KMS_KEY_ARNS}"],
+        "Condition": {
+          "StringLike": {
+            "kms:ViaService": "s3.*.amazonaws.com"
+          }
+        }
+      }
+    ]
+  }
+}
