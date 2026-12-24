@@ -23,8 +23,19 @@ const LIST_PROFILES_DEFINITION = {
   annotations: { readOnlyHint: true },
 };
 
+/** 説明文の差し替え。省略時は上の固定の文を使う。 */
+export interface ToolsListText {
+  awsProfile: string;
+  listTool: string;
+}
+
 /** result.tools[] の対象ツールへ aws_profile を注入する。注入したら true。形状が違えば何もせず false。 */
-function injectIntoResponse(config: ProfilesConfig, msg: unknown, addListTool: boolean): boolean {
+function injectIntoResponse(
+  config: ProfilesConfig,
+  msg: unknown,
+  addListTool: boolean,
+  text: ToolsListText | undefined,
+): boolean {
   if (!isObj(msg) || !isObj(msg.result) || !Array.isArray(msg.result.tools)) return false;
   let changed = false;
   for (const t of msg.result.tools) {
@@ -40,7 +51,10 @@ function injectIntoResponse(config: ProfilesConfig, msg: unknown, addListTool: b
       console.warn(`tools_list: aws_profile conflict (tool=${t.name})`);
       continue;
     }
-    props.aws_profile = { ...AWS_PROFILE_SCHEMA };
+    props.aws_profile = {
+      ...AWS_PROFILE_SCHEMA,
+      ...(text ? { description: text.awsProfile } : {}),
+    };
     inputSchema.properties = props;
     if (inputSchema.type === undefined) inputSchema.type = "object";
     t.inputSchema = inputSchema;
@@ -50,7 +64,10 @@ function injectIntoResponse(config: ProfilesConfig, msg: unknown, addListTool: b
     if (msg.result.tools.some((t) => isObj(t) && t.name === LIST_PROFILES_TOOL)) {
       console.warn(`tools_list: ${LIST_PROFILES_TOOL} conflict`);
     } else {
-      msg.result.tools.push(structuredClone(LIST_PROFILES_DEFINITION));
+      msg.result.tools.push({
+        ...structuredClone(LIST_PROFILES_DEFINITION),
+        ...(text ? { description: text.listTool } : {}),
+      });
       changed = true;
     }
   }
@@ -62,6 +79,7 @@ function sseRewrite(
   text: string,
   id: unknown,
   addListTool: boolean,
+  toolsListText: ToolsListText | undefined,
 ): string | undefined {
   const events = text.split(/\r?\n\r?\n/).filter((e) => e.trim() !== "");
   if (events.length !== 1) return undefined;
@@ -75,7 +93,7 @@ function sseRewrite(
     return undefined;
   }
   if (!isObj(msg) || msg.id !== id) return undefined;
-  if (!injectIntoResponse(config, msg, addListTool)) return undefined;
+  if (!injectIntoResponse(config, msg, addListTool, toolsListText)) return undefined;
   const out: string[] = [];
   let placed = false;
   for (const l of lines) {
@@ -99,6 +117,7 @@ export async function rewriteToolsListResponse(
   id: unknown,
   /** false なら list_aws_profiles を追加しない（tools/list の 2 ページ目以降）。 */
   addListTool = true,
+  toolsListText?: ToolsListText,
 ): Promise<Response> {
   if (upstream.status !== 200) return upstream;
   const ct = (upstream.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
@@ -111,12 +130,12 @@ export async function rewriteToolsListResponse(
   if (isJson) {
     try {
       const msg: unknown = JSON.parse(text);
-      if (injectIntoResponse(config, msg, addListTool)) out = JSON.stringify(msg);
+      if (injectIntoResponse(config, msg, addListTool, toolsListText)) out = JSON.stringify(msg);
     } catch {
       console.warn("tools_list: response is not valid JSON; passing through");
     }
   } else {
-    out = sseRewrite(config, text, id, addListTool);
+    out = sseRewrite(config, text, id, addListTool, toolsListText);
     if (out === undefined) console.warn("tools_list: cannot rewrite SSE response; passing through");
   }
 

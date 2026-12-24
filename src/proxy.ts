@@ -1,6 +1,6 @@
 import { AwsClient } from "aws4fetch";
 import type { ProfilesConfig } from "./profiles";
-import { rewriteToolsListResponse } from "./toolslist";
+import { rewriteToolsListResponse, type ToolsListText } from "./toolslist";
 
 export interface ProxyCredentials {
   accessKeyId: string;
@@ -24,6 +24,8 @@ export interface ProxyOptions {
   rpc?: unknown;
   /** 指定すると、単一の tools/list リクエストの応答に aws_profile を注入する（accept も JSON にする）。 */
   profiles?: ProfilesConfig;
+  /** tools/list に足す説明文の差し替え。profiles を指定したときだけ使う。 */
+  toolsListText?: ToolsListText;
   fetch?: typeof fetch;
 }
 
@@ -163,7 +165,13 @@ export async function proxyToAwsMcp(request: Request, opts: ProxyOptions): Promi
       // params.cursor がある（2 ページ目以降）ときは list_aws_profiles を追加しない
       const params = listRpc.params;
       const paged = isPlainObject(params) && params.cursor !== undefined && params.cursor !== null;
-      const res = await rewriteToolsListResponse(upstream, opts.profiles, listRpc.id, !paged);
+      const res = await rewriteToolsListResponse(
+        upstream,
+        opts.profiles,
+        listRpc.id,
+        !paged,
+        opts.toolsListText,
+      );
       const h = new Headers(res.headers);
       for (const name of DROP_RESPONSE_HEADERS) h.delete(name);
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
