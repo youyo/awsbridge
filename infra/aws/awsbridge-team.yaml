@@ -1,0 +1,1089 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  awsbridge team mode - IAM OIDC provider (issuer = Cloudflare), one relay role, and the team roles
+  (read-only, and optionally power user) that the relay role can assume. One stack per AWS account.
+
+# Path of a request:
+#
+#   Worker JWT (issuer = Cloudflare, aud = kind, sub = worker:<id>)
+#     -> RelayRole            sts:AssumeRoleWithWebIdentity
+#     -> <kind> team role     sts:AssumeRole with SourceIdentity and the awsbridge_team session tag
+#     -> scoped credentials   sts:GetScopedCredentials, then the AWS MCP server
+#
+# This stack is separate from awsbridge.yaml (the email mode) and does not touch it. An account can have both;
+# then set EmailStackExists=true so that the team roles cannot change the email mode's roles, provider or stack.
+#
+# Kinds (readonly, poweruser) share ONE relay role. What separates them is the aud of the relay session,
+# checked in two independent places. Keep both:
+#   1. the trust policy of each team role  (StringEquals on its own aud)
+#   2. an explicit Deny per kind on the relay role  (StringNotEquals)
+# Rules for conditions on the aud key: StringEquals in trust policies, StringNotEquals in those Denies, nothing
+# else. No IfExists, StringLike, ForAnyValue, ForAllValues or wildcards. Do not put the aud condition on the
+# relay role's Allow instead: in the same account the trust policy alone is enough, so that Allow limits nothing.
+#
+# To add a kind (or a custom team role, which must be a kind of its own or belong to one), add all of these here:
+#   parameters (audience, teams, role name) and the Rules that keep every audience different;
+#   conditions "installed", "active" and "stop"; the provider's ClientIdList; the relay role's Audiences, RoleArns
+#   and per-kind Deny; the team role with AwsbridgeDenies; its stop and revoke policies; the output.
+# There is deliberately no parameter for ARNs of roles created elsewhere: the relay role reaches only roles of this
+# stack, so stop, revocation and self-protection cover everything it can reach.
+#
+# WARNING:
+# - PowerUserAccess is a NotAction policy and ReadOnlyAccess is not version-pinned: new AWS services and actions are
+#   included automatically. The Denies below are a floor, not a boundary. A power user session can still reach the
+#   permissions of existing roles through compute it can change (Lambda, ECS, SSM, CodeBuild, ...).
+# - "Not through the AWS MCP server" is a restriction of the path. Someone who holds a team role session can call the
+#   AWS MCP server with it.
+# - Do not enable the power user role in the Organizations management account, a StackSets delegated administrator
+#   account, or the administrator account of a self-managed StackSet. This template cannot check that.
+# - Nothing else in the account may use the same Cloudflare issuer: stopping removes audiences, or the provider.
+#
+# UNVERIFIED AWS behaviour is marked "UNVERIFIED (U..)" at the place to change. A wrong assumption fails closed (access is
+# refused), except for U39 (a Deny might not cover an action) and U29 (a stop might be slow or incomplete).
+
+Parameters:
+  CloudflareAccountId:
+    Type: String
+    Description: Cloudflare account ID (32 lowercase hex characters). The issuer is https://oidc.cloudflare.com/accounts/<id>.
+    AllowedPattern: "^[0-9a-f]{32}$"
+  McpWorkerId:
+    Type: String
+    Description: >-
+      Immutable ID of the awsbridge Worker, without the "worker:" prefix. Only this deployed Worker can enter.
+      Deleting and recreating the Worker changes the ID.
+    # ":" is not allowed, so a Preview subject (worker:<id>:preview:<id>) cannot be configured by mistake.
+    AllowedPattern: "^[A-Za-z0-9_-]{1,64}$"
+  ReadOnlyAudience:
+    Type: String
+    Description: Audience (aud) of the read-only kind. Same value in every account and in the Worker's oidc_tokens binding.
+    AllowedPattern: "^[A-Za-z0-9._:/-]{1,64}$"
+  AllowedSourceIdentities:
+    Type: String
+    Description: >-
+      Upper bound of the users (sts:SourceIdentity = lowercase email), comma separated without spaces.
+      A wildcard is allowed in the local part only (e.g. *@example.com). Team membership is checked by the Worker.
+    AllowedPattern: '^[a-z0-9._+*-]+@[a-z0-9-]+(\.[a-z0-9-]+)+(,[a-z0-9._+*-]+@[a-z0-9-]+(\.[a-z0-9-]+)+)*$'
+  ReadOnlyAllowedTeams:
+    Type: String
+    Description: Team IDs that may use the read-only role, comma separated without spaces. 1-16 characters of a-z, 0-9 and "-" each.
+    # UNVERIFIED (U13): the trust policy must fit in 2,048 characters (default quota). IAM rejects the stack otherwise.
+    AllowedPattern: "^[a-z0-9-]{1,16}(,[a-z0-9-]{1,16})*$"
+  EnablePowerUser:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create the power user team role in this account (opt-in per account).
+  PowerUserAudience:
+    Type: String
+    Default: ""
+    Description: Audience (aud) of the power user kind. Required when EnablePowerUser is true. Must differ from ReadOnlyAudience.
+    AllowedPattern: "^([A-Za-z0-9._:/-]{1,64})?$"
+  PowerUserAllowedTeams:
+    Type: String
+    Default: ""
+    Description: Team IDs that may use the power user role, in the same format as ReadOnlyAllowedTeams. Required when EnablePowerUser is true.
+    AllowedPattern: "^([a-z0-9-]{1,16}(,[a-z0-9-]{1,16})*)?$"
+  PowerUserPassableEcsTaskRoleArns:
+    Type: String
+    Default: ""
+    Description: >-
+      ARNs of the roles of this account that the power user role may pass to ECS tasks (iam:PassRole, only to
+      ecs-tasks.amazonaws.com), comma separated without spaces. Empty means not granted. Ignored unless EnablePowerUser is true.
+    AllowedPattern: "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64})*)?$"
+  PowerUserPassableBedrockServiceRoleArns:
+    Type: String
+    Default: ""
+    Description: >-
+      ARNs of the roles of this account that the power user role may pass to Bedrock jobs (iam:PassRole, only to
+      bedrock.amazonaws.com), in the same format. Empty means not granted. Ignored unless EnablePowerUser is true.
+    AllowedPattern: "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64})*)?$"
+  RolePath:
+    Type: String
+    Default: awsbridge
+    MaxLength: 32
+    Description: >-
+      IAM path of the roles, without leading or trailing slash. Use a path dedicated to awsbridge: the team roles are
+      denied every IAM write (and iam:PassRole) on everything under it.
+    AllowedPattern: "^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
+  RelayRoleName:
+    Type: String
+    Default: awsbridge-relay
+    Description: Name of the relay role.
+    AllowedPattern: "^[A-Za-z0-9_+=.@-]{1,64}$"
+  ReadOnlyTeamRoleName:
+    Type: String
+    Default: awsbridge-team-readonly
+    Description: Name of the read-only team role.
+    AllowedPattern: "^[A-Za-z0-9_+=.@-]{1,64}$"
+  PowerUserTeamRoleName:
+    Type: String
+    Default: awsbridge-team-poweruser
+    Description: Name of the power user team role.
+    AllowedPattern: "^[A-Za-z0-9_+=.@-]{1,64}$"
+  # No default on purpose: forgetting it would silently leave the email mode's stack unprotected.
+  EmailStackExists:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Description: Whether the email mode stack (awsbridge.yaml) exists in this account. If true, set all four Email* values below.
+  EmailStackName:
+    Type: String
+    Default: ""
+    Description: Name of the email mode stack to protect. Empty if there is none.
+    AllowedPattern: "^([A-Za-z][A-Za-z0-9-]{0,127})?$"
+  EmailReadOnlyRoleName:
+    Type: String
+    Default: ""
+    Description: ReadOnlyRoleName of the email mode stack. Empty if there is none.
+    AllowedPattern: "^([A-Za-z0-9_+=,.@-]{1,64})?$"
+  EmailDebugRoleName:
+    Type: String
+    Default: ""
+    Description: DebugRoleName of the email mode stack. Empty if there is none.
+    AllowedPattern: "^([A-Za-z0-9_+=,.@-]{1,64})?$"
+  EmailIssuerHost:
+    Type: String
+    Default: ""
+    Description: IssuerHost of the email mode stack (its OIDC provider). Empty if there is none.
+    AllowedPattern: "^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$"
+  StackSetName:
+    Type: String
+    Default: ""
+    Description: Name of the StackSet that deploys this template, to protect it as well. Empty if StackSets is not used.
+    AllowedPattern: "^([A-Za-z][A-Za-z0-9-]{0,127})?$"
+  # Stop and revocation. Two separate parameters, both off by default. They do NOT reach the email mode's roles.
+  RelayStop:
+    Type: String
+    Default: none
+    AllowedValues: [none, readonly, poweruser, chain]
+    Description: >-
+      Emergency stop. readonly / poweruser stop that kind only. chain stops every kind of this stack (new and existing
+      sessions). The email mode is not affected.
+  RevokeIssuedBefore:
+    Type: String
+    Default: ""
+    Description: >-
+      Deny every session of every role in this stack issued before this UTC time (YYYY-MM-DDThh:mm:ssZ). Empty means none.
+      It applies to all kinds, even when RelayStop selects one.
+    AllowedPattern: "^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z)?$"
+
+Rules:
+  PowerUserValues:
+    RuleCondition:
+      Fn::Equals: [{ Ref: EnablePowerUser }, "true"]
+    Assertions:
+      - Assert:
+          Fn::Not: [{ "Fn::Equals": [{ Ref: PowerUserAudience }, ""] }]
+        AssertDescription: PowerUserAudience is required when EnablePowerUser is true.
+      - Assert:
+          Fn::Not: [{ "Fn::Equals": [{ Ref: PowerUserAllowedTeams }, ""] }]
+        AssertDescription: PowerUserAllowedTeams is required when EnablePowerUser is true.
+      # The aud is the only thing that separates the kinds.
+      - Assert:
+          Fn::Not: [{ "Fn::Equals": [{ Ref: PowerUserAudience }, { Ref: ReadOnlyAudience }] }]
+        AssertDescription: PowerUserAudience must differ from ReadOnlyAudience.
+  EmailStackValues:
+    RuleCondition:
+      Fn::Equals: [{ Ref: EmailStackExists }, "true"]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Or:
+                - Fn::Equals: [{ Ref: EmailStackName }, ""]
+                - Fn::Equals: [{ Ref: EmailReadOnlyRoleName }, ""]
+                - Fn::Equals: [{ Ref: EmailDebugRoleName }, ""]
+                - Fn::Equals: [{ Ref: EmailIssuerHost }, ""]
+        AssertDescription: Set EmailStackName, EmailReadOnlyRoleName, EmailDebugRoleName and EmailIssuerHost when EmailStackExists is true.
+  NoEmailStackValues:
+    RuleCondition:
+      Fn::Equals: [{ Ref: EmailStackExists }, "false"]
+    Assertions:
+      - Assert:
+          Fn::And:
+            - Fn::Equals: [{ Ref: EmailStackName }, ""]
+            - Fn::Equals: [{ Ref: EmailReadOnlyRoleName }, ""]
+            - Fn::Equals: [{ Ref: EmailDebugRoleName }, ""]
+            - Fn::Equals: [{ Ref: EmailIssuerHost }, ""]
+        AssertDescription: The Email* values are ignored unless EmailStackExists is true. Leave them empty or set it to true.
+
+Conditions:
+  HasPowerUser:
+    Fn::Equals: [{ Ref: EnablePowerUser }, "true"]
+  ProtectEmailStack:
+    Fn::Equals: [{ Ref: EmailStackExists }, "true"]
+  ProtectStackSet:
+    Fn::Not: [{ "Fn::Equals": [{ Ref: StackSetName }, ""] }]
+  # The passable role lists count only when the power user role exists, so leftover values grant nothing.
+  HasPassableEcsTaskRoles:
+    Fn::And:
+      - Condition: HasPowerUser
+      - Fn::Not: [{ "Fn::Equals": [{ Ref: PowerUserPassableEcsTaskRoleArns }, ""] }]
+  HasPassableBedrockServiceRoles:
+    Fn::And:
+      - Condition: HasPowerUser
+      - Fn::Not: [{ "Fn::Equals": [{ Ref: PowerUserPassableBedrockServiceRoleArns }, ""] }]
+  HasPassableRoles:
+    Fn::Or:
+      - Condition: HasPassableEcsTaskRoles
+      - Condition: HasPassableBedrockServiceRoles
+  # Which roles get the stop policy. The relay role is shared, so it gets one only when every kind is stopped.
+  StopRelay:
+    Fn::Equals: [{ Ref: RelayStop }, chain]
+  StopReadOnly:
+    Fn::Or:
+      - Condition: StopRelay
+      - Fn::Equals: [{ Ref: RelayStop }, readonly]
+  StopPowerUser:
+    Fn::And:
+      - Condition: HasPowerUser
+      - Fn::Or:
+          - Condition: StopRelay
+          - Fn::Equals: [{ Ref: RelayStop }, poweruser]
+  # Which audiences the provider accepts.
+  ReadOnlyActive:
+    Fn::Not: [{ Condition: StopReadOnly }]
+  PowerUserActive:
+    Fn::And:
+      - Condition: HasPowerUser
+      - Fn::Not: [{ Condition: StopPowerUser }]
+  HasActiveKind:
+    Fn::Or:
+      - Condition: ReadOnlyActive
+      - Condition: PowerUserActive
+  Revoke:
+    Fn::Not: [{ "Fn::Equals": [{ Ref: RevokeIssuedBefore }, ""] }]
+  RevokePowerUser:
+    Fn::And:
+      - Condition: HasPowerUser
+      - Condition: Revoke
+
+Mappings:
+  # Actions of the explicit Denies, shared by every team role (AwsbridgeDenies). Do not remove any.
+  # UNVERIFIED (U39): the names are known to cfn-lint 1.59.0 or the Service Authorization Reference, but that each
+  # one is actually denied has not been tried. Fix names here.
+  DenyActions:
+    TrailTamper:
+      Actions:
+        - cloudtrail:StopLogging
+        - cloudtrail:DeleteTrail
+        - cloudtrail:UpdateTrail
+        - cloudtrail:PutEventSelectors
+        - cloudtrail:DeleteEventDataStore
+        - cloudtrail:UpdateEventDataStore
+        - cloudtrail:StopEventDataStoreIngestion
+    RoleChaining:
+      Actions:
+        - sts:AssumeRole
+        - sts:AssumeRoleWithWebIdentity
+        - sts:AssumeRoleWithSAML
+        - sts:AssumeRoot
+        - sts:GetFederationToken
+        - sts:GetSessionToken
+        - sts:GetWebIdentityToken
+    IdentityCreation:
+      Actions:
+        - iam:CreateUser
+        - iam:CreateAccessKey
+        - iam:CreateLoginProfile
+        - iam:UpdateLoginProfile
+        - iam:CreateRole
+        - iam:UpdateAssumeRolePolicy
+        - iam:CreateOpenIDConnectProvider
+        - iam:AddClientIDToOpenIDConnectProvider
+        - iam:CreateSAMLProvider
+        - iam:CreateServiceSpecificCredential
+        - iam:UploadSSHPublicKey
+        - iam:UploadSigningCertificate
+        - iam:AttachUserPolicy
+        - iam:PutUserPolicy
+        - iam:AttachRolePolicy
+        - iam:PutRolePolicy
+        - iam:AddUserToGroup
+        - iam:AttachGroupPolicy
+        - iam:PutGroupPolicy
+        - iam:CreatePolicy
+        - iam:CreatePolicyVersion
+        - iam:SetDefaultPolicyVersion
+        - iam:DeleteRolePermissionsBoundary
+        - iam:PutRolePermissionsBoundary
+        - iam:DeleteUserPermissionsBoundary
+        - iam:PutUserPermissionsBoundary
+        - iam:TagRole
+        - identitystore:CreateUser
+        - identitystore:CreateGroupMembership
+        - sso:CreateAccountAssignment
+        - sso:CreatePermissionSet
+        - sso:PutInlinePolicyToPermissionSet
+        - sso:AttachManagedPolicyToPermissionSet
+        - sso:AttachCustomerManagedPolicyReferenceToPermissionSet
+        - sso:DeletePermissionsBoundaryFromPermissionSet
+        - sso:PutPermissionsBoundaryToPermissionSet
+        - rolesanywhere:CreateTrustAnchor
+        - rolesanywhere:CreateProfile
+        - rolesanywhere:UpdateProfile
+        - rolesanywhere:EnableTrustAnchor
+        - rolesanywhere:EnableProfile
+        - cognito-identity:GetOpenIdTokenForDeveloperIdentity
+        - cognito-identity:SetIdentityPoolRoles
+        - cognito-identity:UpdateIdentityPool
+        - eks:CreateAccessEntry
+        - eks:UpdateAccessEntry
+        - eks:AssociateAccessPolicy
+    SsmParameterRead:
+      Actions:
+        - ssm:GetParameter
+        - ssm:GetParameters
+        - ssm:GetParametersByPath
+        - ssm:GetParameterHistory
+        - ssm:PutResourcePolicy
+        - ssm:DeleteResourcePolicy
+    SecretsManagerRead:
+      Actions:
+        - secretsmanager:GetSecretValue
+        - secretsmanager:BatchGetSecretValue
+        - secretsmanager:PutResourcePolicy
+        - secretsmanager:DeleteResourcePolicy
+        - secretsmanager:AssociateCrossAccountReplica
+    IrreversiblePurchase:
+      Actions:
+        - ec2:PurchaseReservedInstancesOffering
+        - ec2:PurchaseHostReservation
+        - ec2:PurchaseScheduledInstances
+        - ec2:PurchaseCapacityBlock
+        - ec2:PurchaseCapacityBlockExtension
+        - memorydb:PurchaseReservedNodesOffering
+        - savingsplans:CreateSavingsPlan
+        - rds:PurchaseReservedDBInstancesOffering
+        - elasticache:PurchaseReservedCacheNodesOffering
+        - redshift:PurchaseReservedNodeOffering
+        - es:PurchaseReservedInstanceOffering
+        - dynamodb:PurchaseReservedCapacityOfferings
+        - route53domains:RegisterDomain
+        - route53domains:TransferDomain
+        - route53domains:RenewDomain
+        - aws-marketplace:Subscribe
+        - aws-marketplace:AcceptAgreementRequest
+        - aws-marketplace:CreateAgreementRequest
+    KmsKeyDestroyAndPolicy:
+      Actions:
+        - kms:ScheduleKeyDeletion
+        - kms:DeleteImportedKeyMaterial
+        - kms:PutKeyPolicy
+        - kms:DisableKey
+        - kms:DeleteCustomKeyStore
+        - kms:DisconnectCustomKeyStore
+        - kms:UpdateCustomKeyStore
+        - kms:ReplicateKey
+        - kms:UpdateAlias
+        - kms:DeleteAlias
+        - kms:RevokeGrant
+        - kms:RetireGrant
+        - kms:UntagResource
+    SecretWriteDelete:
+      Actions:
+        - secretsmanager:PutSecretValue
+        - secretsmanager:UpdateSecret
+        - secretsmanager:DeleteSecret
+        - secretsmanager:UpdateSecretVersionStage
+        - secretsmanager:RotateSecret
+        - secretsmanager:CancelRotateSecret
+        - secretsmanager:RestoreSecret
+        - secretsmanager:ReplicateSecretToRegions
+        - secretsmanager:RemoveRegionsFromReplication
+        - secretsmanager:StopReplicationToReplica
+        - secretsmanager:DisassociateCrossAccountReplica
+        - secretsmanager:UntagResource
+        - ssm:PutParameter
+        - ssm:DeleteParameter
+        - ssm:DeleteParameters
+        - ssm:LabelParameterVersion
+        - ssm:UnlabelParameterVersion
+    SsmParameterTagChange:
+      Actions:
+        - ssm:AddTagsToResource
+        - ssm:RemoveTagsFromResource
+
+Resources:
+  # UNVERIFIED (U0): registering this issuer without a thumbprint, and that the token has no azp claim
+  # (IAM would then compare azp instead of aud).
+  #
+  # Stopping a kind removes its audience here, which also stops roles outside this stack that trust the provider.
+  # When no kind is left, the provider itself is removed instead of leaving ClientIdList empty or using a dummy value:
+  # whether an empty list is accepted is unverified (U29 a/h), and if it were rejected, the whole update would roll
+  # back together with the stop policies below. CloudFormation removes the provider after those policies are in place,
+  # so the main stop (Deny on every role) does not depend on it. UNVERIFIED (U29 b): removing and restoring it.
+  CloudflareOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: HasActiveKind
+    Metadata:
+      cfn-lint:
+        config:
+          # An empty PowerUserAudience never reaches ClientIdList (Rules PowerUserValues).
+          ignore_checks: [W1030]
+    Properties:
+      Url:
+        Fn::Sub: "https://oidc.cloudflare.com/accounts/${CloudflareAccountId}"
+      ClientIdList:
+        - Fn::If: [ReadOnlyActive, { Ref: ReadOnlyAudience }, { Ref: AWS::NoValue }]
+        - Fn::If: [PowerUserActive, { Ref: PowerUserAudience }, { Ref: AWS::NoValue }]
+      Tags:
+        - Key: project
+          Value: awsbridge
+
+  # The condition keys contain the Cloudflare account ID, and CloudFormation cannot use intrinsic functions in
+  # mapping keys, so policies with the aud key are built as JSON strings.
+  RelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path:
+        Fn::Sub: "/${RolePath}/"
+      RoleName:
+        Ref: RelayRoleName
+      MaxSessionDuration: 3600
+      # First hop. Only StringEquals on aud (the kinds installed in this account) and sub.
+      AssumeRolePolicyDocument:
+        Fn::Sub:
+          - |-
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "RelayFromMcpWorker",
+                  "Effect": "Allow",
+                  "Principal": { "Federated": "${ProviderArn}" },
+                  "Action": "sts:AssumeRoleWithWebIdentity",
+                  "Condition": {
+                    "StringEquals": {
+                      "oidc.cloudflare.com/accounts/${CloudflareAccountId}:aud": ["${Audiences}"],
+                      "oidc.cloudflare.com/accounts/${CloudflareAccountId}:sub": "worker:${McpWorkerId}"
+                    }
+                  }
+                }
+              ]
+            }
+          # Ref orders the creation. While the provider is removed (stop), the same ARN is written as text.
+          - ProviderArn:
+              Fn::If:
+                - HasActiveKind
+                - Ref: CloudflareOidcProvider
+                - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}"
+            Audiences:
+              Fn::If:
+                - HasPowerUser
+                - Fn::Join: ['","', [{ Ref: ReadOnlyAudience }, { Ref: PowerUserAudience }]]
+                - Ref: ReadOnlyAudience
+      # RoleArns feeds both the Allow and the NotResource, so the two lists cannot differ.
+      # UNVERIFIED (U47, U37): that the aud key stays in the relay session. If it does not, the per-kind Deny always
+      # applies and nothing can be assumed; the fallback is one relay role per kind.
+      Policies:
+        - PolicyName: AwsbridgeRelay
+          PolicyDocument:
+            Fn::Sub:
+              - |-
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Sid": "AssumeSameAccountTeamRoles",
+                      "Effect": "Allow",
+                      "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                      "Resource": ["${RoleArns}"]
+                    },
+                    {
+                      "Sid": "DenyAssumeOutsideApproved",
+                      "Effect": "Deny",
+                      "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                      "NotResource": ["${RoleArns}"]
+                    },
+                    {
+                      "Sid": "DenyReadonlyRoleForOtherAud",
+                      "Effect": "Deny",
+                      "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                      "Resource": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/${ReadOnlyTeamRoleName}",
+                      "Condition": {
+                        "StringNotEquals": {
+                          "oidc.cloudflare.com/accounts/${CloudflareAccountId}:aud": "${ReadOnlyAudience}"
+                        }
+                      }
+                    }${PowerUserDeny}
+                  ]
+                }
+              - RoleArns:
+                  Fn::If:
+                    - HasPowerUser
+                    - Fn::Join:
+                        - '","'
+                        - - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/${ReadOnlyTeamRoleName}"
+                          - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/${PowerUserTeamRoleName}"
+                    - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/${ReadOnlyTeamRoleName}"
+                PowerUserDeny:
+                  Fn::If:
+                    - HasPowerUser
+                    - Fn::Sub: |-
+                        ,
+                        {
+                          "Sid": "DenyPoweruserRoleForOtherAud",
+                          "Effect": "Deny",
+                          "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                          "Resource": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/${PowerUserTeamRoleName}",
+                          "Condition": {
+                            "StringNotEquals": {
+                              "oidc.cloudflare.com/accounts/${CloudflareAccountId}:aud": "${PowerUserAudience}"
+                            }
+                          }
+                        }
+                    - ""
+      Tags:
+        - Key: project
+          Value: awsbridge
+
+  ReadOnlyTeamRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn-lint:
+        config:
+          # cfn-lint 1.59.0 does not know sts:GetScopedCredentials and
+          # secretsmanager:(Associate|Disassociate)CrossAccountReplica yet. The unit tests pin the action lists.
+          ignore_checks: [W1034, W3037]
+    Properties:
+      Path:
+        Fn::Sub: "/${RolePath}/"
+      RoleName:
+        Ref: ReadOnlyTeamRoleName
+      MaxSessionDuration: 3600
+      ManagedPolicyArns:
+        - Fn::Sub: "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+      # Second hop (same account). The trust policy alone grants it, so every condition lives here.
+      # The principal is the relay role ARN itself: a mistake in a condition cannot open it to other principals.
+      # UNVERIFIED (U26, U47, U1', U36): that the aud key of the relay session is present in the requests of all
+      # three actions, so that one statement works. If only TagSession / SetSourceIdentity lack it, split the
+      # statement and keep every condition, aud included, on sts:AssumeRole. A missing key fails closed.
+      AssumeRolePolicyDocument:
+        Fn::Sub:
+          - |-
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "AwsbridgeTeamViaRelayReadonly",
+                  "Effect": "Allow",
+                  "Principal": { "AWS": "${RelayRole.Arn}" },
+                  "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                  "Condition": {
+                    "StringEquals": {
+                      "oidc.cloudflare.com/accounts/${CloudflareAccountId}:aud": "${ReadOnlyAudience}",
+                      "aws:RequestTag/awsbridge_team": ["${Teams}"]
+                    },
+                    "ForAllValues:StringEquals": { "aws:TagKeys": ["awsbridge_team"] },
+                    "StringLike": {
+                      "sts:SourceIdentity": ["${SourceIdentities}"],
+                      "sts:RoleSessionName": "awsbridge-*"
+                    },
+                    "Null": { "aws:RequestTag/awsbridge_team": "false", "sts:SourceIdentity": "false" }
+                  }
+                }
+              ]
+            }
+          - Teams:
+              Fn::Join: ['","', { "Fn::Split": [",", { Ref: ReadOnlyAllowedTeams }] }]
+            SourceIdentities:
+              Fn::Join: ['","', { "Fn::Split": [",", { Ref: AllowedSourceIdentities }] }]
+      Policies:
+        - PolicyName: AwsbridgeDenies
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 1. Anything not called through the AWS MCP server. No IfExists: a missing key must mean Deny.
+              # Only sts:GetScopedCredentials is exempt (the Worker calls it directly with this session).
+              # UNVERIFIED (U38): downstream calls made by a service on the caller's behalf (FAS), e.g.
+              # Athena -> S3, may lack the key and be denied. Fix here, in both team roles, if so.
+              - Sid: DenyOutsideAwsMcp
+                Effect: Deny
+                NotAction:
+                  - sts:GetScopedCredentials
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    "aws:CalledViaAWSMCP": aws-mcp.amazonaws.com
+              # 2. Self-protection. RolePath/* covers the relay role and both team roles.
+              - Sid: DenyAwsbridgeIamWrite
+                Effect: Deny
+                NotAction:
+                  - "iam:Get*"
+                  - "iam:List*"
+                Resource:
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/*"
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${RolePath}/*"
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}"
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EmailReadOnlyRoleName}"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EmailDebugRoleName}"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/${EmailIssuerHost}"
+                      - Ref: AWS::NoValue
+              - Sid: DenyAwsbridgeStackWrite
+                Effect: Deny
+                NotAction:
+                  - "cloudformation:Describe*"
+                  - "cloudformation:Get*"
+                  - "cloudformation:List*"
+                  - "cloudformation:Detect*"
+                Resource:
+                  - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/${AWS::StackName}/*"
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/${EmailStackName}/*"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectStackSet
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/StackSet-${StackSetName}-*/*"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectStackSet
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stackset/${StackSetName}:*"
+                      - Ref: AWS::NoValue
+              - Sid: DenyTrailTamper
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, TrailTamper, Actions]
+                Resource: "*"
+              - Sid: DenyRoleChaining
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, RoleChaining, Actions]
+                Resource: "*"
+              # 3. Creating or widening identities.
+              - Sid: DenyIdentityCreation
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, IdentityCreation, Actions]
+                Resource: "*"
+              # 4. Reading secret values.
+              - Sid: DenySsmParameterRead
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SsmParameterRead, Actions]
+                Resource: "*"
+              - Sid: DenySecretsManagerRead
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SecretsManagerRead, Actions]
+                Resource: "*"
+              # 5. Purchases that cannot be undone.
+              - Sid: DenyIrreversiblePurchase
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, IrreversiblePurchase, Actions]
+                Resource: "*"
+              # 6. KMS key destruction and key policies.
+              - Sid: DenyKmsKeyDestroyAndPolicy
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, KmsKeyDestroyAndPolicy, Actions]
+                Resource: "*"
+              # 7. Writing and deleting secret values. secretsmanager:CreateSecret and TagResource are left out on purpose.
+              - Sid: DenySecretWriteDelete
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SecretWriteDelete, Actions]
+                Resource: "*"
+              - Sid: DenySsmParameterTagChange
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SsmParameterTagChange, Actions]
+                Resource:
+                  Fn::Sub: "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/*"
+        # ReadOnlyAccess does not include this action. UNVERIFIED (U43): whether STS checks it at all.
+        - PolicyName: AwsbridgeGetScopedCredentials
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowGetScopedCredentials
+                Effect: Allow
+                Action: sts:GetScopedCredentials
+                Resource: "*"
+      Tags:
+        - Key: project
+          Value: awsbridge
+
+  # Opt-in. PowerUserAccess already allows sts:GetScopedCredentials. It does not include iam:PassRole; see
+  # PowerUserPassRolePolicy.
+  PowerUserTeamRole:
+    Type: AWS::IAM::Role
+    Condition: HasPowerUser
+    Metadata:
+      cfn-lint:
+        config:
+          # cfn-lint 1.59.0 does not know sts:GetScopedCredentials and
+          # secretsmanager:(Associate|Disassociate)CrossAccountReplica yet. The unit tests pin the action lists.
+          ignore_checks: [W1034, W3037]
+    Properties:
+      Path:
+        Fn::Sub: "/${RolePath}/"
+      RoleName:
+        Ref: PowerUserTeamRoleName
+      MaxSessionDuration: 3600
+      ManagedPolicyArns:
+        - Fn::Sub: "arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess"
+      # Second hop (same account). The trust policy alone grants it, so every condition lives here.
+      # The principal is the relay role ARN itself: a mistake in a condition cannot open it to other principals.
+      # UNVERIFIED (U26, U47, U1', U36): that the aud key of the relay session is present in the requests of all
+      # three actions, so that one statement works. If only TagSession / SetSourceIdentity lack it, split the
+      # statement and keep every condition, aud included, on sts:AssumeRole. A missing key fails closed.
+      AssumeRolePolicyDocument:
+        Fn::Sub:
+          - |-
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "AwsbridgeTeamViaRelayPoweruser",
+                  "Effect": "Allow",
+                  "Principal": { "AWS": "${RelayRole.Arn}" },
+                  "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                  "Condition": {
+                    "StringEquals": {
+                      "oidc.cloudflare.com/accounts/${CloudflareAccountId}:aud": "${PowerUserAudience}",
+                      "aws:RequestTag/awsbridge_team": ["${Teams}"]
+                    },
+                    "ForAllValues:StringEquals": { "aws:TagKeys": ["awsbridge_team"] },
+                    "StringLike": {
+                      "sts:SourceIdentity": ["${SourceIdentities}"],
+                      "sts:RoleSessionName": "awsbridge-*"
+                    },
+                    "Null": { "aws:RequestTag/awsbridge_team": "false", "sts:SourceIdentity": "false" }
+                  }
+                }
+              ]
+            }
+          - Teams:
+              Fn::Join: ['","', { "Fn::Split": [",", { Ref: PowerUserAllowedTeams }] }]
+            SourceIdentities:
+              Fn::Join: ['","', { "Fn::Split": [",", { Ref: AllowedSourceIdentities }] }]
+      # Keep identical to AwsbridgeDenies of ReadOnlyTeamRole.
+      Policies:
+        - PolicyName: AwsbridgeDenies
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 1. Anything not called through the AWS MCP server. No IfExists: a missing key must mean Deny.
+              # Only sts:GetScopedCredentials is exempt (the Worker calls it directly with this session).
+              # UNVERIFIED (U38): downstream calls made by a service on the caller's behalf (FAS), e.g.
+              # Athena -> S3, may lack the key and be denied. Fix here, in both team roles, if so.
+              - Sid: DenyOutsideAwsMcp
+                Effect: Deny
+                NotAction:
+                  - sts:GetScopedCredentials
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    "aws:CalledViaAWSMCP": aws-mcp.amazonaws.com
+              # 2. Self-protection. RolePath/* covers the relay role and both team roles.
+              - Sid: DenyAwsbridgeIamWrite
+                Effect: Deny
+                NotAction:
+                  - "iam:Get*"
+                  - "iam:List*"
+                Resource:
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RolePath}/*"
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${RolePath}/*"
+                  - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}"
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EmailReadOnlyRoleName}"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EmailDebugRoleName}"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/${EmailIssuerHost}"
+                      - Ref: AWS::NoValue
+              - Sid: DenyAwsbridgeStackWrite
+                Effect: Deny
+                NotAction:
+                  - "cloudformation:Describe*"
+                  - "cloudformation:Get*"
+                  - "cloudformation:List*"
+                  - "cloudformation:Detect*"
+                Resource:
+                  - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/${AWS::StackName}/*"
+                  - Fn::If:
+                      - ProtectEmailStack
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/${EmailStackName}/*"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectStackSet
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/StackSet-${StackSetName}-*/*"
+                      - Ref: AWS::NoValue
+                  - Fn::If:
+                      - ProtectStackSet
+                      - Fn::Sub: "arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stackset/${StackSetName}:*"
+                      - Ref: AWS::NoValue
+              - Sid: DenyTrailTamper
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, TrailTamper, Actions]
+                Resource: "*"
+              - Sid: DenyRoleChaining
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, RoleChaining, Actions]
+                Resource: "*"
+              # 3. Creating or widening identities.
+              - Sid: DenyIdentityCreation
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, IdentityCreation, Actions]
+                Resource: "*"
+              # 4. Reading secret values.
+              - Sid: DenySsmParameterRead
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SsmParameterRead, Actions]
+                Resource: "*"
+              - Sid: DenySecretsManagerRead
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SecretsManagerRead, Actions]
+                Resource: "*"
+              # 5. Purchases that cannot be undone.
+              - Sid: DenyIrreversiblePurchase
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, IrreversiblePurchase, Actions]
+                Resource: "*"
+              # 6. KMS key destruction and key policies.
+              - Sid: DenyKmsKeyDestroyAndPolicy
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, KmsKeyDestroyAndPolicy, Actions]
+                Resource: "*"
+              # 7. Writing and deleting secret values. secretsmanager:CreateSecret and TagResource are left out on purpose.
+              - Sid: DenySecretWriteDelete
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SecretWriteDelete, Actions]
+                Resource: "*"
+              - Sid: DenySsmParameterTagChange
+                Effect: Deny
+                Action:
+                  Fn::FindInMap: [DenyActions, SsmParameterTagChange, Actions]
+                Resource:
+                  Fn::Sub: "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/*"
+      Tags:
+        - Key: project
+          Value: awsbridge
+
+  # iam:PassRole for the listed roles only. A task or job runs with the passed role's permissions, and none of the
+  # Denies of this stack are inherited. List dedicated, least-privilege roles, never an existing broad one.
+  # Roles under RolePath and the email mode's roles cannot be passed even if listed (DenyAwsbridgeIamWrite).
+  PowerUserPassRolePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasPassableRoles
+    Properties:
+      RoleName:
+        Ref: PowerUserTeamRole
+      PolicyName: AwsbridgePassRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Fn::If:
+              - HasPassableEcsTaskRoles
+              - Sid: PassRoleForEcsRunTask
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  Fn::Split: [",", { Ref: PowerUserPassableEcsTaskRoleArns }]
+                Condition:
+                  StringEquals:
+                    "aws:CalledViaAWSMCP": aws-mcp.amazonaws.com
+                    "iam:PassedToService": ecs-tasks.amazonaws.com
+              - Ref: AWS::NoValue
+          - Fn::If:
+              - HasPassableBedrockServiceRoles
+              - Sid: PassRoleForBedrockJobs
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  Fn::Split: [",", { Ref: PowerUserPassableBedrockServiceRoleArns }]
+                Condition:
+                  StringEquals:
+                    "aws:CalledViaAWSMCP": aws-mcp.amazonaws.com
+                    "iam:PassedToService": bedrock.amazonaws.com
+              - Ref: AWS::NoValue
+          # A parameter pattern cannot compare the account ID, so ARNs of other accounts are denied here.
+          - Sid: DenyPassRoleOutsideAccount
+            Effect: Deny
+            Action: iam:PassRole
+            NotResource:
+              Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+
+  # Extra floor for the power user role, on top of the seven Denies. Pending the owner's decision: to leave it out,
+  # delete this one resource (nothing else refers to it).
+  # kms:CreateGrant is denied without a condition, which can break services that create grants with the caller's
+  # permissions (e.g. attaching encrypted EBS volumes).
+  PowerUserFloorDeniesPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasPowerUser
+    Properties:
+      RoleName:
+        Ref: PowerUserTeamRole
+      PolicyName: AwsbridgeFloorDenies
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyDetectionTamper
+            Effect: Deny
+            Action:
+              - guardduty:DeleteDetector
+              - guardduty:UpdateDetector
+              - config:StopConfigurationRecorder
+              - config:DeleteConfigurationRecorder
+              - config:DeleteDeliveryChannel
+              - securityhub:DisableSecurityHub
+              - access-analyzer:DeleteAnalyzer
+            Resource: "*"
+          - Sid: DenyExternalSharing
+            Effect: Deny
+            Action:
+              - kms:CreateGrant
+              - ec2:ModifySnapshotAttribute
+              - ec2:ModifyImageAttribute
+              - rds:ModifyDBSnapshotAttribute
+              - rds:ModifyDBClusterSnapshotAttribute
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare
+            Resource: "*"
+
+  # Stop: existing sessions of the stopped roles lose every permission, whenever they were issued.
+  # The policy names are fixed because emergency scripts use them. Never add other statements to these policies.
+  # UNVERIFIED (U29): how long it takes to apply.
+  RelayStopPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: StopRelay
+    Properties:
+      RoleName:
+        Ref: RelayRole
+      PolicyName: AwsbridgeRelayStop
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyAllWhenRelayStop
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+
+  ReadOnlyTeamStopPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: StopReadOnly
+    Properties:
+      RoleName:
+        Ref: ReadOnlyTeamRole
+      PolicyName: AwsbridgeRelayStop
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyAllWhenRelayStop
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+
+  PowerUserTeamStopPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: StopPowerUser
+    Properties:
+      RoleName:
+        Ref: PowerUserTeamRole
+      PolicyName: AwsbridgeRelayStop
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyAllWhenRelayStop
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+
+  # Revocation: one cutoff for every role of this stack.
+  RelayRevokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: Revoke
+    Properties:
+      RoleName:
+        Ref: RelayRole
+      PolicyName: AwsbridgeRevokeIssuedBefore
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyTokensIssuedBefore
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              DateLessThan:
+                "aws:TokenIssueTime":
+                  Ref: RevokeIssuedBefore
+
+  ReadOnlyTeamRevokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: Revoke
+    Properties:
+      RoleName:
+        Ref: ReadOnlyTeamRole
+      PolicyName: AwsbridgeRevokeIssuedBefore
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyTokensIssuedBefore
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              DateLessThan:
+                "aws:TokenIssueTime":
+                  Ref: RevokeIssuedBefore
+
+  PowerUserTeamRevokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: RevokePowerUser
+    Properties:
+      RoleName:
+        Ref: PowerUserTeamRole
+      PolicyName: AwsbridgeRevokeIssuedBefore
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyTokensIssuedBefore
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              DateLessThan:
+                "aws:TokenIssueTime":
+                  Ref: RevokeIssuedBefore
+
+Outputs:
+  RelayRoleArn:
+    Description: ARN of the relay role (first hop).
+    Value:
+      Fn::GetAtt: [RelayRole, Arn]
+  ReadOnlyTeamRoleArn:
+    Description: ARN of the read-only team role.
+    Value:
+      Fn::GetAtt: [ReadOnlyTeamRole, Arn]
+  PowerUserTeamRoleArn:
+    Condition: HasPowerUser
+    Description: ARN of the power user team role.
+    Value:
+      Fn::GetAtt: [PowerUserTeamRole, Arn]
+  OidcProviderArn:
+    Condition: HasActiveKind
+    Description: ARN of the IAM OIDC provider for the Cloudflare issuer.
+    Value:
+      Ref: CloudflareOidcProvider
