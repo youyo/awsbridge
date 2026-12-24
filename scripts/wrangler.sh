@@ -46,7 +46,7 @@ fi
 # ---- versions 経路 ----
 shift # deploy
 
-# wrangler 4.112 の versions upload が受け付ける引数だけを通す。受け付けないものは黙って捨てずに止める
+# wrangler 4.177 の versions upload が受け付ける引数だけを通す。受け付けないものは黙って捨てずに止める
 reject() {
   echo "wrangler.sh: deploy の引数 '$1' は versions upload で使えません。$2" >&2
   echo "  triggers（Custom Domain・Route）を含めて deploy するときは AWSBRIDGE_WRANGLER_DEPLOY_MODE=deploy を指定してください。" >&2
