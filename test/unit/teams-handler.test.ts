@@ -749,6 +749,20 @@ describe("枠の返却", () => {
     expect(t.steps).toEqual([...ISSUED, "release"]);
   });
 
+  it("枠を受け取った時点で要求が切れていれば、枠を 1 回返して、上流に送らない", async () => {
+    const t = setup();
+    const controller = new AbortController();
+    t.world.acquire = async () => {
+      controller.abort();
+      return { ok: true, leaseId: "lease-1" };
+    };
+    const { response } = await t.finish({ signal: controller.signal });
+    expect(response.status).toBe(503);
+    expect(releases(t)).toBe(1);
+    expect(t.seen.release[0]?.[1]).toBe("lease-1");
+    expect(t.seen.upstream).toHaveLength(0);
+  });
+
   it("上流がヘッダーを返す前に要求が切れたら、上流の通信も止めて 1 回だけ返す", async () => {
     const t = setup();
     t.world.upstream = (sent) =>

@@ -4,7 +4,13 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { cleanup, snapshot, writeSnapshot } from "./teams-snapshot-fixture";
+import {
+  cleanup,
+  parameterFile,
+  snapshot,
+  stackParameters,
+  writeSnapshot,
+} from "./teams-snapshot-fixture";
 
 const root = new URL("../../", import.meta.url).pathname;
 
@@ -170,6 +176,29 @@ describe("scripts/teams/check.ts", () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toMatch(/^INFO A11 account=prod-app: /m);
     expect(r.stdout).toMatch(/^WARN C6 team=team-a: /m);
+    expect(r.stdout + r.stderr).not.toMatch(SECRETS);
+  });
+
+  it("--params は実状態の検査にも渡る。ファイルが chain で実状態が none なら A10 で 1", () => {
+    const { dir, args } = workdir();
+    const params = join(dir, "params-stop");
+    mkdirSync(params);
+    const put = (alias: string, override: Record<string, string> = {}) =>
+      writeFileSync(
+        join(params, `${alias}.json`),
+        parameterFile({ ...stackParameters(alias), ...override }),
+      );
+    put("prod-app");
+    put("stg-web", { RelayStop: "chain" });
+    const withParams = [...args, "--params", params];
+    // ファイルそのものは静的な検査を通る。FAIL は実状態との食い違いだけ
+    expect(run(withParams).status).toBe(0);
+
+    const r = run([...withParams, "--snapshot", writeSnapshot(snapshot())]);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toMatch(/^FAIL A10 account=stg-web: .*RelayStop/m);
+    for (const line of r.stdout.split("\n").filter((l) => l.startsWith("FAIL")))
+      expect(line).toMatch(/^FAIL A10 account=stg-web: /);
     expect(r.stdout + r.stderr).not.toMatch(SECRETS);
   });
 

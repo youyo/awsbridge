@@ -567,6 +567,43 @@ describe("流量制御（クライアントの切断が Worker に届く起動�
       fakes.endStreams();
     }
   });
+
+  it("本文の配信中にクライアントが切れたら、上流が何も書かなくても接続が切れて、枠が返る", async () => {
+    const base = direct?.base as string;
+    // 上流が黙っている間は書き込みが起きないので、切断は request.signal でしか分からない
+    const req = httpRequest(`${base}/t/team-l/mcp?e2e-background&e2e-no-cancel`, {
+      method: "POST",
+      agent: false,
+      headers: {
+        "content-type": "application/json",
+        "cf-access-jwt-assertion": await fakes.accessJwt("lee@example.com", "e2e-aud-team-l"),
+      },
+    });
+    req.on("error", () => {});
+    let status: number | undefined;
+    let received = "";
+    req.on("response", (res) => {
+      status = res.statusCode;
+      res.on("data", (chunk) => {
+        received += String(chunk);
+      });
+      res.on("error", () => {});
+    });
+    req.end(JSON.stringify(rpc("e2e/stream-quiet")));
+    try {
+      await expect.poll(() => received, { timeout: 5000 }).toContain("data: {}");
+      expect(status).toBe(200);
+      expect(fakes.openStreams()).toBe(1);
+      await expectOverloaded(base);
+      req.socket?.resetAndDestroy();
+      await expect.poll(() => fakes.openStreams(), { timeout: 5000 }).toBe(0);
+      const res = await untilAdmitted(base);
+      expect(res.status, res.text).toBe(200);
+    } finally {
+      req.destroy();
+      fakes.endStreams();
+    }
+  });
 });
 
 /** STS か OIDC の失敗。AWS の文面は返さず、上流には送らない。 */

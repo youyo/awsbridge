@@ -447,6 +447,14 @@ export async function startFakes(trust: Trust) {
       });
       return;
     }
+    if (rpc.method === "e2e/stream-quiet") {
+      // 最初の塊の後は何も書かない SSE。書き込みの失敗では切断が分からない。endStreams か、相手の切断で終わる
+      res.setHeader("content-type", "text/event-stream");
+      res.write("event: message\ndata: {}\n\n");
+      streams.add(res);
+      res.on("close", () => streams.delete(res));
+      return;
+    }
     if (rpc.method === "e2e/header-hold") {
       // 応答のヘッダーを返さない。endStreams か、相手の切断で終わる
       streams.add(res);

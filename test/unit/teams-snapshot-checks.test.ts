@@ -647,6 +647,24 @@ describe("11.6-8: Access", () => {
       ["C5 team-b"],
     );
   });
+
+  // destinations が正しくても、ほかの項目がパスの外を指せば FAIL（絞った形でも落ちないことは check が比べる）
+  it.each([
+    [
+      "domain",
+      (a: Any) => {
+        a.domain = "mcp.example.com";
+      },
+    ],
+    [
+      "self_hosted_domains",
+      (a: Any) => {
+        a.self_hosted_domains = ["mcp.example.com/t/team-b/", "mcp.example.com"];
+      },
+    ],
+  ])("%s だけがチームのパスの外を指すアプリ → C5", (_, change) => {
+    breaks((s) => change(app(s, "team-b")), ["C5 team-b"]);
+  });
 });
 
 describe("11.6-9: 用途の中身は静的な検査が見る", () => {
@@ -744,6 +762,33 @@ describe("11.6-10: 読めないものは合格にしない", () => {
     change(s.aws["stg-web"]);
     const found = failed(check(s));
     for (const id of ALL_A) expect(found).toContain(id);
+  });
+
+  it.each([
+    [
+      "プロバイダーの応答が IsTruncated",
+      (a: Any) => {
+        a.providers[PROVIDER("stg-web")].IsTruncated = true;
+      },
+    ],
+    [
+      "プロバイダーの応答に Marker",
+      (a: Any) => {
+        a.providers[PROVIDER("stg-web")].Marker = "next";
+      },
+    ],
+    [
+      "スタックの一覧に NextToken",
+      (a: Any) => {
+        a.stacks.default.NextToken = "next";
+      },
+    ],
+  ])("%s → 絞った後も、続きがあるので FAIL", (_, change) => {
+    const s = snapshot();
+    change(s.aws["stg-web"]);
+    const findings = check(s);
+    for (const id of ALL_A) expect(failed(findings)).toContain(id);
+    expect(reasons(findings, "A1")).toContain("に続きがある");
   });
 
   it("MaxSessionDuration が読めない・違う → A11", () => {

@@ -56,6 +56,25 @@ export class FakeOidc extends WorkerEntrypoint<E2eEnv, { audience: string }> {
   }
 }
 
+/** 受け手の取り消しを、元の本文に伝えない応答にする。 */
+function withoutCancel(response: Response): Response {
+  const reader = response.body?.getReader();
+  if (!reader) return response;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (cancelled) return;
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return new Response(body, response);
+}
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
@@ -71,6 +90,8 @@ export default {
     if (url.searchParams.has("e2e-background")) {
       ctx.waitUntil(new Promise((r) => setTimeout(r, 15_000)));
     }
-    return entry.fetch(request, env, ctx);
+    const response = await entry.fetch(request, env, ctx);
+    // 切断のとき workerd は応答の本文も取り消す。それを本番の入口に伝えず、request.signal だけが残る状況を作る
+    return url.searchParams.has("e2e-no-cancel") ? withoutCancel(response) : response;
   },
 } satisfies ExportedHandler<E2eEnv>;
