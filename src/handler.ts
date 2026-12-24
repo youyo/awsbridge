@@ -4,6 +4,7 @@ import type { JWK, JWTVerifyGetKey } from "jose";
 import { AccessJwtError, accessTokenFromRequest, verifyAccessJwt } from "./access";
 import { publicJwkOf } from "./keys";
 import { buildDiscovery, buildSessionName, publicJwksTolerant, signStsToken } from "./oidc";
+import { MAX_POST_BYTES, readPostBody } from "./post-body";
 import {
   listProfiles,
   type ProfilesConfig,
@@ -118,37 +119,6 @@ function isAllowedOrigin(origin: string, allowed: string | undefined): boolean {
     .includes(origin);
 }
 
-const MAX_POST_BYTES = 32 * 1024 * 1024;
-
-// Content-Length は早期拒否だけに使い、デコード前の実バイト数も必ず検査する。
-async function readPostBody(request: Request, limit: number): Promise<string | Response> {
-  const tooLarge = () => errorBody("payload_too_large", 413);
-  const declared = request.headers.get("content-length");
-  if (declared !== null && Number(declared) > limit) {
-    void request.body?.cancel().catch(() => {});
-    return tooLarge();
-  }
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let bytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
-      bytes += value.byteLength;
-      if (bytes > limit) {
-        void reader.cancel().catch(() => {});
-        return tooLarge();
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 async function handleMcp(request: Request, env: Env, deps: HandlerDeps): Promise<Response> {
   // CSRF 対策。Access はブラウザの Cookie からも Cf-Access-Jwt-Assertion を差し込むため、
   // 認証だけでは防げない。Origin が付いている（ブラウザ由来）なら許可リストに無い限り拒否する。
@@ -215,7 +185,7 @@ async function handleMcp(request: Request, env: Env, deps: HandlerDeps): Promise
         request,
         Math.min(deps.maxPostBytes ?? MAX_POST_BYTES, MAX_POST_BYTES),
       );
-      if (typeof body !== "string") return body;
+      if (body === null) return errorBody("payload_too_large", 413);
       bodyText = body;
     } catch {
       return errorBody("body_read_failed", 400);

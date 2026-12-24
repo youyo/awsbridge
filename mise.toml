@@ -96,6 +96,36 @@ run = [
   "mise run secrets",
 ]
 
+# ---- チーム方式。scripts/teams/*.ts の引数は `--` の後に渡す ----
+
+[tasks."teams:build"]
+description = "チーム方式の設定（config/teams/）を検証・展開して config/teams.generated.json を書く"
+run = "pnpm tsx scripts/teams/build.ts"
+
+[tasks."teams:check"]
+description = "チーム方式の検査（外に出ない静的な検査。--snapshot で実状態も見る）"
+run = "pnpm tsx scripts/teams/check.ts"
+
+[tasks."teams:diff"]
+description = "チーム方式の権限の増減を表で出す（--base <変更前の config/teams/>）"
+run = "pnpm tsx scripts/teams/diff.ts"
+
+[tasks."teams:collect"]
+description = "チーム方式の実状態を読み取りで集めて .teams-snapshot/ に保存する（--aws | --access | --worker）"
+run = "pnpm tsx scripts/teams/collect.ts"
+
+[tasks."teams:deploy"]
+description = "チーム方式の Worker を配る。ビルドと静的な検査が両方成功しなければ配らない（設定は AWSBRIDGE_WRANGLER_CONFIG、既定 wrangler.team.jsonc）"
+run = [
+  "mise run teams:build",
+  "mise run teams:check",
+  "AWSBRIDGE_WRANGLER_CONFIG=\"${AWSBRIDGE_WRANGLER_CONFIG:-wrangler.team.jsonc}\" bash scripts/wrangler.sh deploy --var \"ISSUER:${AWSBRIDGE_ISSUER:?mise.local.toml に AWSBRIDGE_ISSUER を設定してください}\"",
+]
+
+[tasks."teams:secret"]
+description = "Worker secret ACCESS_POLICY_READ_TOKEN を登録する（値は wrangler の入力で渡し、ファイルにも引数にも置かない）"
+run = "AWSBRIDGE_WRANGLER_CONFIG=\"${AWSBRIDGE_WRANGLER_CONFIG:-wrangler.team.jsonc}\" bash scripts/wrangler.sh secret put ACCESS_POLICY_READ_TOKEN"
+
 [tasks."deploy:aws"]
 description = "CloudFormation で IAM OIDC プロバイダーとロールをデプロイ"
 run = "bash scripts/deploy-aws.sh"
