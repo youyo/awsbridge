@@ -23,6 +23,7 @@ fi
 # deploy を versions upload + versions deploy に置き換えるのは、モードが versions で --dry-run が無いときだけ
 use_versions=0
 if [ "${1:-}" = "deploy" ]; then
+  # 未確認: oidc_tokens と Durable Object を持つ Worker が、2 回目以降に versions の経路で通ることに頼っている
   mode="${AWSBRIDGE_WRANGLER_DEPLOY_MODE:-versions}"
   case "$mode" in
     versions) use_versions=1 ;;

@@ -539,13 +539,31 @@ describe("S11: 広い読み取り", () => {
     ["s3:GetObject", "*"],
     ["s3:ListBucket", "arn:aws:s3:::*"],
     ["kms:DescribeKey", "arn:aws:kms:*:111122223333:key/*"],
+    ["s3:ListBucket", "arn:aws:s3:::prod-*"],
+    ["s3:GetObject", "arn:aws:s3:::prod-*/*"],
+    ["s3:GetObject", "arn:aws:s3:::*-logs/reports/x.csv"],
+    ["s3:ListBucket", "arn:aws:s3:::prod-dat?"],
   ])("%s の Resource が %s なら WARN", (action, resource) => {
     expect(warnings(broad(action, resource)).map((f) => f.id)).toEqual(["S11"]);
     expect(failedIds(broad(action, resource))).toEqual([]);
   });
 
-  it("バケットを限っていれば出ない", () => {
-    expect(warnings(broad("s3:GetObject", "arn:aws:s3:::example-data/*"))).toEqual([]);
+  it.each(["arn:aws:s3:::example-data/*", "arn:aws:s3:::example-data/logs-?/*"])(
+    "バケットを限っていれば出ない（%s）",
+    (resource) => {
+      expect(warnings(broad("s3:GetObject", resource))).toEqual([]);
+    },
+  );
+
+  it("アカウントの値でバケット名を広げても WARN（FAIL にはしない）", () => {
+    const input = rebuilt({
+      ...BASE,
+      accounts: edit(BASE.accounts, (a) => {
+        a["prod-app"].values.ATHENA_DATA_BUCKET_ARNS = ["arn:aws:s3:::prod-*"];
+      }),
+    });
+    expect(failedIds(input)).toEqual([]);
+    expect(warnings(input).map((f) => [f.id, f.account])).toContainEqual(["S11", "prod-app"]);
   });
 });
 

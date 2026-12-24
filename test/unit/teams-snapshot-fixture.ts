@@ -66,14 +66,21 @@ export function stackParameters(alias: string): Record<string, string> {
   };
 }
 
+const parameterList = (parameters: Record<string, string>) =>
+  Object.entries(parameters).map(([ParameterKey, ParameterValue]) => ({
+    ParameterKey,
+    ParameterValue,
+  }));
+
+/** `aws cloudformation --parameters file://` のファイルの中身。 */
+export const parameterFile = (parameters: Record<string, string>): string =>
+  JSON.stringify(parameterList(parameters));
+
 const stackOf = (alias: string, name: string, parameters: Record<string, string>) => ({
   StackId: `arn:aws:cloudformation:us-east-1:${ACCOUNT_IDS[alias]}:stack/${name}/00000000-0000-4000-8000-000000000001`,
   StackName: name,
   StackStatus: "CREATE_COMPLETE",
-  Parameters: Object.entries(parameters).map(([ParameterKey, ParameterValue]) => ({
-    ParameterKey,
-    ParameterValue,
-  })),
+  Parameters: parameterList(parameters),
 });
 
 export const emailRole = (alias: string, name: string, subjects: string[]) => ({

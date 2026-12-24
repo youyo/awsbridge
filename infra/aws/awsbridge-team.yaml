@@ -319,6 +319,7 @@ Mappings:
         - rolesanywhere:CreateTrustAnchor
         - rolesanywhere:CreateProfile
         - rolesanywhere:UpdateProfile
+        - rolesanywhere:UpdateTrustAnchor
         - rolesanywhere:EnableTrustAnchor
         - rolesanywhere:EnableProfile
         - cognito-identity:GetOpenIdTokenForDeveloperIdentity

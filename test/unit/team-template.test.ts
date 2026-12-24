@@ -126,7 +126,7 @@ const stoppedKinds = (c: Combination) =>
 /** 空白を除いた文字数（IAM の上限の数え方）。 */
 const size = (doc: Json) => JSON.stringify(doc).length;
 
-/** 7 つの Deny（設計書 v7 3.4 の写し）。Resource の無い 2 つは自己保護の対象で、別に確かめる。 */
+/** 7 つの Deny の期待値。Resource の無い 2 つは自己保護の対象で、別に確かめる。 */
 const SEVEN_DENIES: Record<string, Json> = {
   DenyOutsideAwsMcp: {
     NotAction: ["sts:GetScopedCredentials"],
@@ -207,6 +207,7 @@ const SEVEN_DENIES: Record<string, Json> = {
       "rolesanywhere:CreateTrustAnchor",
       "rolesanywhere:CreateProfile",
       "rolesanywhere:UpdateProfile",
+      "rolesanywhere:UpdateTrustAnchor",
       "rolesanywhere:EnableTrustAnchor",
       "rolesanywhere:EnableProfile",
       "cognito-identity:GetOpenIdTokenForDeveloperIdentity",
@@ -543,7 +544,7 @@ describe("どの条件の組み合わせでも成り立つこと", () => {
     });
   });
 
-  it("7 つの Deny が両方のチーム用ロールに全部そろい、設計（v7 3.4）と一致する", () => {
+  it("7 つの Deny が両方のチーム用ロールに全部そろい、期待値と一致する", () => {
     forEachCombination((r, c, label) => {
       for (const k of kindsOf(c)) {
         const statements = inlinePolicies(r, ROLE_ID[k]).AwsbridgeDenies.Statement;
@@ -1231,7 +1232,7 @@ describe("文字数の上限", () => {
       STOP_POLICY,
       REVOKE_POLICY,
     ]);
-    // 後で FAS の除外の 2 文（設計書 v7 3.4）に替えると増える分
+    // 後で FAS の除外の 2 文に替えると増える分
     const FAS_EXCEPTION = 404;
     for (const id of ["RelayRole", "ReadOnlyTeamRole", "PowerUserTeamRole"])
       expect(total(id) + FAS_EXCEPTION, id).toBeLessThanOrEqual(10240);

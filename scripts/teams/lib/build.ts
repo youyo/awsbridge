@@ -116,6 +116,7 @@ export const DENIED_ACTIONS: readonly string[] = [
   "rolesanywhere:CreateTrustAnchor",
   "rolesanywhere:CreateProfile",
   "rolesanywhere:UpdateProfile",
+  "rolesanywhere:UpdateTrustAnchor",
   "rolesanywhere:EnableTrustAnchor",
   "rolesanywhere:EnableProfile",
   "cognito-identity:GetOpenIdTokenForDeveloperIdentity",
@@ -527,6 +528,8 @@ const configVersionOf = (a: BundleTeam["access"]) =>
 
 /** 用途の Policy を 1 つのアカウントの値で展開し、固定の Deny を足して圧縮する。 */
 // 未確認: GetScopedCredentials がこの形の Policy を受け、2,048 文字以内ならセッショントークンの大きさの上限にも収まる前提
+// 未確認: 用途の Policy で AWS MCP の各ツールが動き、durationSeconds の後も長いタスクを追え、
+// リソース側のポリシーだけでは子に権限が増えない前提（定義の JSON にはコメントを書けないので、ここに置く）
 function policyFor(definition: Definition, account: Account, where: string): string {
   const statements = expanding(where, () =>
     expandStatements(definition.statements, {

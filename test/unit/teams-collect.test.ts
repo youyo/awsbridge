@@ -31,7 +31,9 @@ import {
   CF_ACCOUNT,
   cleanup,
   EXAMPLE_DIR,
+  parameterFile,
   sources,
+  stackParameters,
   tmp,
   workerSnapshot,
 } from "./teams-snapshot-fixture";
@@ -162,6 +164,109 @@ describe("teams:collect", () => {
     const input = { snapshotDir: opts.out, sources: sources() };
     const findings = [...checkAws(input), ...checkAccess(input), ...checkWorker(input)];
     expect(findings.filter((x) => x.level === "FAIL")).toEqual([]);
+  });
+
+  it("検査が読まない値は保存しない。それでも teams:check --snapshot は FAIL 0 で終わる", async () => {
+    const HIDDEN = "hidden-value-not-real";
+    const hiddenStack = {
+      StackId: `arn:aws:cloudformation:us-east-1:${ACCOUNT_IDS["prod-app"]}:stack/other/x`,
+      StackName: "other",
+      StackStatus: "UPDATE_COMPLETE",
+      Description: HIDDEN,
+      Parameters: [{ ParameterKey: "DbPassword", ParameterValue: HIDDEN }],
+      Outputs: [{ OutputKey: "Key", OutputValue: HIDDEN }],
+    };
+    const f = fakes({
+      aws: (args, output) => {
+        const o = structuredClone(output);
+        const tags = [{ Key: "note", Value: HIDDEN }];
+        if (args[1] === "get-account-authorization-details")
+          for (const r of o.RoleDetailList) Object.assign(r, { Tags: tags, RoleId: HIDDEN });
+        if (args[1] === "get-open-id-connect-provider")
+          Object.assign(o, { Tags: tags, ThumbprintList: [HIDDEN] });
+        if (args[1] === "get-role") Object.assign(o.Role, { Tags: tags, Description: HIDDEN });
+        if (args[1] === "describe-stacks") {
+          for (const stack of o.Stacks) {
+            Object.assign(stack, { Tags: tags, Outputs: hiddenStack.Outputs });
+            // チーム方式と email 方式のスタックでも、検査が読まないパラメーターは残さない
+            stack.Parameters.push({ ParameterKey: "Another", ParameterValue: HIDDEN });
+          }
+          if (argument(args, "--profile") === "prod-app") o.Stacks.push(hiddenStack);
+        }
+        return o;
+      },
+      api: (url, response) => {
+        const r = structuredClone(response);
+        const result = r.body?.result;
+        if (url.pathname.endsWith("/access/apps"))
+          for (const app of result)
+            Object.assign(app, {
+              saas_app: { client_secret: HIDDEN },
+              scim_config: { authentication: { password: HIDDEN } },
+              policies: app.policies.map((p: Any) => ({ ...p, include: [HIDDEN] })),
+            });
+        else if (url.pathname.includes("/access/policies/")) result.created_by = HIDDEN;
+        else if (url.pathname.includes("/workers/workers/"))
+          Object.assign(result, { tags: [HIDDEN] });
+        else if (url.pathname.endsWith("/deployments"))
+          Object.assign(result.deployments[0], {
+            author_email: HIDDEN,
+            annotations: { "workers/message": HIDDEN },
+          });
+        else {
+          result.metadata = { author_email: HIDDEN };
+          result.resources.script = { etag: HIDDEN };
+          result.resources.bindings.push(
+            { type: "plain_text", name: "ISSUER", text: HIDDEN },
+            { type: "json", name: "SETTINGS", json: { key: HIDDEN } },
+            { type: "unknown_kind", name: "OTHER", value: HIDDEN },
+          );
+        }
+        return r;
+      },
+    });
+    const opts = options();
+    expect((await collect(opts, f.deps)).failures, f.log.join("\n")).toEqual([]);
+
+    const saved = ["aws/prod-app", "aws/stg-web", `access/${CF_ACCOUNT}`, "worker/worker"].map(
+      (path) => readFileSync(join(opts.out, `${path}.json`), "utf8"),
+    );
+    expect(saved.join("\n")).not.toContain(HIDDEN);
+    expect(saved.join("\n")).not.toMatch(/Outputs|DbPassword/);
+    // スタックがあったこと、バインディングの名前と種類は残す
+    expect(
+      read(opts.out, "aws/prod-app.json").stacks.default.Stacks.map((x: Any) => x.StackName),
+    ).toContain("other");
+    const bindings = read(opts.out, "worker/worker.json").versions.v1.resources.bindings;
+    expect(bindings).toContainEqual({ type: "secret_text", name: "ACCESS_POLICY_READ_TOKEN" });
+    expect(bindings).toContainEqual({ type: "plain_text", name: "ISSUER" });
+
+    const dir = tmp("awsbridge-teams-flow-");
+    cpSync(EXAMPLE_DIR, join(dir, "teams"), { recursive: true });
+    cpSync(join(root, "config/teams.example.generated.json"), join(dir, "teams.generated.json"));
+    mkdirSync(join(dir, "teams/params"));
+    for (const alias of ["prod-app", "stg-web"])
+      writeFileSync(join(dir, `teams/params/${alias}.json`), parameterFile(stackParameters(alias)));
+    writeFileSync(
+      join(dir, "wrangler.jsonc"),
+      readFileSync(join(root, "wrangler.team.jsonc"), "utf8").replace(
+        "./config/teams.generated.json",
+        "./teams.generated.json",
+      ),
+    );
+    const r = spawnSync(
+      join(root, "node_modules/.bin/tsx"),
+      [
+        "scripts/teams/check.ts",
+        ...["--dir", join(dir, "teams"), "--wrangler", join(dir, "wrangler.jsonc")],
+        ...["--snapshot", opts.out],
+      ],
+      { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH ?? "" } },
+    );
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain("FAIL 0");
+    // 実状態も見ている
+    expect(r.stdout).toMatch(/^INFO A11 account=prod-app: /m);
   });
 
   it("一覧のコマンドと、GET だけを呼ぶ。ページの続きを最後まで読む", async () => {

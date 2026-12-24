@@ -360,7 +360,7 @@ const PERSISTENCE = globs([
   "scheduler:*",
 ]);
 
-const matches = (patterns: RegExp[], action: string) => patterns.some((p) => p.test(action));
+const matches = (patterns: RegExp[], value: string) => patterns.some((p) => p.test(value));
 const nameOf = (action: string) => action.slice(action.indexOf(":") + 1);
 
 const FLAG_RULES: Record<string, (action: string) => boolean> = {
@@ -378,8 +378,12 @@ const FLAG_RULES: Record<string, (action: string) => boolean> = {
   persistence: (a) => matches(PERSISTENCE, a) || /^create.*job$/i.test(nameOf(a)),
 };
 
-// S3・KMS の Resource で、バケットや鍵を限っていない形
-const BROAD_RESOURCE = /^\*$|^arn:[^:]*:(s3|kms):[^:]*:[^:]*:(\*|key\/\*|alias\/\*|\*\/.*)$/;
+// S3・KMS の Resource で、バケットや鍵を限っていない形。S3 はバケット名の一部のワイルドカードも含む（1 つのバケットの下の /* は含まない）
+const BROAD_RESOURCES = [
+  /^\*$/,
+  /^arn:[^:]*:kms:[^:]*:[^:]*:(\*|key\/\*|alias\/\*|\*\/.*)$/,
+  /^arn:[^:]*:s3:[^:]*:[^:]*:[^/]*[*?]/,
+];
 
 // ---- テンプレート ----
 
@@ -1084,10 +1088,13 @@ export function runStaticChecks(input: StaticInput): StaticResult {
       for (const statement of p.statements) {
         if (statement?.Effect !== "Allow") continue;
         if (!actionsOf(statement).some((a) => /^(s3|kms):/i.test(a))) continue;
-        if (values(statement.Resource).some((r) => BROAD_RESOURCE.test(String(r))))
-          add("WARN", "S11", `profile=${p.profile} は広い読み取り（S3・KMS の Resource が *）`, {
-            account: p.alias,
-          });
+        if (values(statement.Resource).some((r) => matches(BROAD_RESOURCES, String(r))))
+          add(
+            "WARN",
+            "S11",
+            `profile=${p.profile} は広い読み取り（S3 のバケットか KMS の鍵を * や ? で広げている）`,
+            { account: p.alias },
+          );
       }
   });
 

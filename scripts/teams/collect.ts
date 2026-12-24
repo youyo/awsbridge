@@ -2,7 +2,7 @@
 //   --aws     AWS CLI で IAM と CloudFormation を読む（アカウントごとに --profile <別名>=<プロファイル>）
 //   --access  Cloudflare の API で Access のアプリとポリシーを読む（CLOUDFLARE_API_TOKEN）
 //   --worker  Cloudflare の API で配置済みの Worker を読む（同上）
-// 保存物には email とアカウント ID が入るので、所有者だけが読める権限にする。出力には件数だけを出す。
+// 保存するのは、検査が読む項目だけ（lib/snapshot-fields.ts）。保存物には email とアカウント ID が入るので、所有者だけが読める権限にする。出力には件数だけを出す。
 // 終了コード: 0 = すべて読めた、2 = 引数の誤り・設定が読めない・1 つでも読めなかった。
 import { spawnSync } from "node:child_process";
 import {
@@ -19,6 +19,7 @@ import { parseArgs } from "node:util";
 import ts from "typescript";
 import { NAME_RE, REGION_RE, record, safeKey, text } from "../../src/teams/config";
 import { SNAPSHOT_MARKER, SNAPSHOT_VERSION, type SnapshotKind } from "./lib/aws-checks";
+import { trimAccess, trimAws, trimWorker } from "./lib/snapshot-fields";
 import { relayValues } from "./lib/static-checks";
 
 /** 呼んでよい AWS CLI のコマンド。読み取りだけ。 */
@@ -46,7 +47,7 @@ const MAX_PAGES = 1000;
 const PROFILE_RE = /^[A-Za-z0-9_.@+][A-Za-z0-9_.@+-]{0,127}$/;
 const CF_ACCOUNT_RE = /^[0-9a-f]{32}$/;
 
-// biome-ignore lint/suspicious/noExplicitAny: 外から来る応答は、そのまま保存して検査の側で確かめる
+// biome-ignore lint/suspicious/noExplicitAny: 外から来る応答の形は、検査の側で確かめる
 type Json = any;
 
 export interface CollectOptions {
@@ -217,6 +218,7 @@ function awsAccount(
   };
   const [details, listProviders, getProvider, getRole, describeStacks] = AWS_READ_COMMANDS;
 
+  // 未確認: 読み取りだけの権限で、ロール・プロバイダー・スタックを全部読めることに頼っている
   const authorizationDetails = call(details, ["--filter", "Role"]);
   const roles: Json[] = authorizationDetails?.RoleDetailList;
   const own = `arn:aws:iam::${account.accountId}:role/`;
@@ -248,7 +250,7 @@ function awsAccount(
   );
 
   return {
-    body: { authorizationDetails, providerList, providers, roleDetails, stacks },
+    body: trimAws({ authorizationDetails, providerList, providers, roleDetails, stacks }),
     summary: `roles=${roles.length} providers=${entries.length}`,
   };
 }
@@ -323,7 +325,7 @@ async function accessAccount(
       await get(deps, token, policyPath, { account: accountId, policy: team.policyId })
     ).result;
   return {
-    body: { accountId, apps, policies },
+    body: trimAccess({ accountId, apps, policies }),
     summary: `apps=${apps.length} policies=${Object.keys(policies).length}`,
   };
 }
@@ -347,7 +349,7 @@ async function worker(
       await get(deps, token, versionPath, { ...ids, version: String(v?.version_id ?? "") })
     ).result;
   return {
-    body: { accountId, scriptName: script, worker: found, deployments, versions },
+    body: trimWorker({ accountId, scriptName: script, worker: found, deployments, versions }),
     summary: `versions=${active.length}`,
   };
 }

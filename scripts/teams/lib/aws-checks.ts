@@ -16,7 +16,13 @@ import {
   normalizeJson,
   POLICY_NAMES,
 } from "./expected-iam";
-import { accountTeams, type Finding, relayValues, type SnapshotCheckInput } from "./static-checks";
+import {
+  accountTeams,
+  type Finding,
+  parseParameterFile,
+  relayValues,
+  type SnapshotCheckInput,
+} from "./static-checks";
 import { loadTeamTemplate } from "./template";
 
 // ---- snapshot の形（teams:collect が書き、検査が読む） ----
@@ -216,14 +222,13 @@ export function readAwsAccount(dir: string, alias: string, accountId: string): A
 
 // ---- email 方式 ----
 
-const isTeamStack = (s: ActualStack) =>
-  ["McpWorkerId", "RelayRoleName", "ReadOnlyTeamRoleName"].every((k) =>
-    Object.hasOwn(s.parameters, k),
-  );
-const isEmailStack = (s: ActualStack) =>
-  ["IssuerHost", "AllowedSubjects", "DebugAllowedSubjects"].every((k) =>
-    Object.hasOwn(s.parameters, k),
-  );
+/** パラメーターの名前から、スタックの種類を見分ける（teams:collect が残すパラメーターを選ぶのにも使う）。 */
+export const isTeamStackKeys = (names: string[]): boolean =>
+  ["McpWorkerId", "RelayRoleName", "ReadOnlyTeamRoleName"].every((k) => names.includes(k));
+export const isEmailStackKeys = (names: string[]): boolean =>
+  ["IssuerHost", "AllowedSubjects", "DebugAllowedSubjects"].every((k) => names.includes(k));
+const isTeamStack = (s: ActualStack) => isTeamStackKeys(Object.keys(s.parameters));
+const isEmailStack = (s: ActualStack) => isEmailStackKeys(Object.keys(s.parameters));
 
 /** Cloudflare の issuer（チーム方式のプロバイダー）のホストの始まり。 */
 const CLOUDFLARE_ISSUER = "oidc.cloudflare.com/";
@@ -247,6 +252,8 @@ export interface EmailMode {
   providers: string[];
   roles: ActualRole[];
   stacks: ActualStack[];
+  /** チーム方式のスタックが申告した名前のうち、収集した email 方式のスタックに無いもの */
+  missingStacks: string[];
   /** email 方式が受け付ける利用者のパターン。あるのに読めないときは undefined。 */
   patterns: string[] | undefined;
 }
@@ -261,7 +268,10 @@ export function emailModeOf(state: AwsAccountState): EmailMode {
   const stacks = state.stacks.filter((s) => !isTeamStack(s) && isEmailStack(s));
 
   const hosts = new Set(stacks.map((s) => s.parameters.IssuerHost as string));
-  const declared = team.some((s) => s.parameters.EmailStackExists === "true");
+  const declaring = team.filter((s) => s.parameters.EmailStackExists === "true");
+  const missingStacks = declaring
+    .map((s) => s.parameters.EmailStackName ?? "")
+    .filter((name) => !stacks.some((s) => s.name === name));
   for (const s of team) if (s.parameters.EmailIssuerHost) hosts.add(s.parameters.EmailIssuerHost);
   for (const role of state.roles)
     for (const statement of role.statements)
@@ -282,7 +292,7 @@ export function emailModeOf(state: AwsAccountState): EmailMode {
       (s) => s.Effect === "Allow" && federated(s).some((arn) => trusting.has(arn)),
     ),
   );
-  const present = declared || stacks.length > 0 || roles.length > 0;
+  const present = declaring.length > 0 || stacks.length > 0 || roles.length > 0;
 
   let readable = true;
   const patterns: string[] = [];
@@ -311,6 +321,7 @@ export function emailModeOf(state: AwsAccountState): EmailMode {
     providers,
     roles,
     stacks,
+    missingStacks,
     patterns: present && (!readable || patterns.length === 0) ? undefined : patterns,
   };
 }
@@ -331,6 +342,19 @@ interface Wanted {
   enablePowerUser: boolean;
   teams: Record<RoleKind, string[]>;
   relay: ReturnType<typeof relayValues>;
+  /** パラメーターのファイルの値。ファイルを渡されていなければ undefined、読めなければ "unreadable"。 */
+  parameterFile: Record<string, string> | "unreadable" | undefined;
+}
+
+function parameterFileOf(input: SnapshotCheckInput, alias: string): Wanted["parameterFile"] {
+  if (input.params === undefined) return undefined;
+  const source = Object.hasOwn(input.params, alias) ? input.params[alias] : undefined;
+  if (source === undefined) return "unreadable";
+  try {
+    return parseParameterFile(source);
+  } catch {
+    return "unreadable";
+  }
 }
 
 function wantedAccounts(input: SnapshotCheckInput): Map<string, Wanted> {
@@ -344,6 +368,7 @@ function wantedAccounts(input: SnapshotCheckInput): Map<string, Wanted> {
         ...teams,
         relay,
         accountId: text(record(accounts[alias], "accounts").accountId, "accountId", /^\d{12}$/),
+        parameterFile: parameterFileOf(input, alias),
       },
     ]),
   );
@@ -368,13 +393,13 @@ function floorDeniesInTemplate(): boolean {
 type Add = (level: Finding["level"], id: string, reason: string) => void;
 
 const ALL_IDS = Array.from({ length: 11 }, (_, i) => `A${i + 1}`);
-const STABLE_STATUS = [
-  "CREATE_COMPLETE",
-  "UPDATE_COMPLETE",
-  "UPDATE_ROLLBACK_COMPLETE",
-  "IMPORT_COMPLETE",
-];
+const ROLLED_BACK = "UPDATE_ROLLBACK_COMPLETE";
+const STABLE_STATUS = ["CREATE_COMPLETE", "UPDATE_COMPLETE", ROLLED_BACK, "IMPORT_COMPLETE"];
+/** 停止と失効のパラメーターと、ファイルに書かないときに効くテンプレートの既定（既定は S9 が確かめる）。 */
+const EMERGENCY_PARAMETERS = { RelayStop: "none", RevokeIssuedBefore: "" };
 const RELAY_STOPS = ["none", "readonly", "poweruser", "chain"];
+/** A5 の WARN に名前を出すロールの数。 */
+const OPEN_ROLES_SHOWN = 5;
 const EMERGENCY_NAMES: string[] = [POLICY_NAMES.stop, POLICY_NAMES.revoke];
 const EMERGENCY_SIDS = [
   "DenyAllWhenRelayStop",
@@ -458,6 +483,30 @@ function trustsRelay(statement: Json, relayArn: string, accountId: string): bool
   );
 }
 
+/** 条件が中継ロールを除いているか。判断できないものは、除いていないとする。 */
+function excludesRelay(statement: Json, relayArn: string): boolean {
+  return conditionEntries(statement).some(({ operator, key, value }) => {
+    if (key.toLowerCase() !== "aws:principalarn") return false;
+    const match = /^(String|Arn)(Not)?(Equals|Like)$/.exec(operator);
+    const patterns = list(value).map(String);
+    // ポリシー変数の値は分からない
+    if (!match || patterns.length === 0 || patterns.some((p) => p.includes("${"))) return false;
+    // ArnEquals もワイルドカードを受け付ける
+    const literal = match[1] === "String" && match[3] === "Equals";
+    const hit = patterns.some((p) => (literal ? p === relayArn : globMatches(p, relayArn)));
+    return match[2] === undefined ? !hit : hit;
+  });
+}
+
+/** アカウント全体（かだれでも）を引き受ける側にしていて、中継ロールも含みうる文か。 */
+function trustsWholeAccount(statement: Json, relayArn: string, accountId: string): boolean {
+  if (statement.Effect !== "Allow") return false;
+  const principal = statement.Principal;
+  const aws = principal === "*" ? ["*"] : list(principal?.AWS).map(String);
+  const whole = ["*", accountId, `arn:aws:iam::${accountId}:root`];
+  return aws.some((p) => whole.includes(p)) && !excludesRelay(statement, relayArn);
+}
+
 function trustsProvider(statement: Json, providerArn: string, host: string): boolean {
   if (statement.Effect !== "Allow") return false;
   if (federated(statement).some((p) => p === providerArn || p === "*")) return true;
@@ -481,6 +530,12 @@ function checkAccount(state: AwsAccountState, wanted: Wanted, now: number, add: 
     unknown("スタックの更新が終わっていない");
     return;
   }
+  if (stack.status === ROLLED_BACK)
+    add(
+      "WARN",
+      "A10",
+      `スタックが ${ROLLED_BACK}。最後の更新が失敗して巻き戻っている（停止や失効の更新だったなら、停止が効いていない可能性がある）`,
+    );
   if (!RELAY_STOPS.includes(stack.parameters.RelayStop ?? "")) {
     unknown("RelayStop が知らない値な");
     return;
@@ -547,13 +602,21 @@ function checkAccount(state: AwsAccountState, wanted: Wanted, now: number, add: 
     want: expected.roles[kind] as ExpectedRole,
   }));
   const allowed = new Set(teamRoles.map(({ want }) => roleArn(want.name)));
-  for (const role of state.roles)
-    if (
-      !allowed.has(role.arn) &&
-      role.arn !== relayArn &&
-      role.statements.some((s) => trustsRelay(s, relayArn, state.accountId))
-    )
+  const open: string[] = [];
+  for (const role of state.roles) {
+    if (allowed.has(role.arn) || role.arn === relayArn) continue;
+    if (role.statements.some((s) => trustsRelay(s, relayArn, state.accountId)))
       fail("A5", `${shownName(role.name)} が中継ロールを信頼している`);
+    else if (role.statements.some((s) => trustsWholeAccount(s, relayArn, state.accountId)))
+      open.push(shownName(role.name));
+  }
+  // 中継ロールの側の Deny が引き受けを止めるので、FAIL にはしない
+  if (open.length > 0)
+    add(
+      "WARN",
+      "A5",
+      `アカウント全体を信頼し、条件で中継ロールを除いていないロールが ${open.length} 件ある（${open.sort().slice(0, OPEN_ROLES_SHOWN).join(", ")}${open.length > OPEN_ROLES_SHOWN ? " ほか" : ""}）。中継ロールの Deny だけが引き受けを止めている`,
+    );
 
   for (const { kind, want } of teamRoles) {
     const role = actual(want);
@@ -591,6 +654,7 @@ function checkAccount(state: AwsAccountState, wanted: Wanted, now: number, add: 
     teamRoles.map(({ want }) => actual(want)),
     fail,
   );
+  checkRequestedStop(stack.parameters, wanted.parameterFile, provider !== undefined, fail);
   checkEmergency(state, expected, settings, roleArn, now, fail);
   checkSessions(state, expected, add);
 }
@@ -670,6 +734,11 @@ function checkSelfProtection(
   const email = emailModeOf(state);
   if (!email.present) return;
   if (email.providers.length === 0) fail("A9", "email 方式の OIDC プロバイダーを特定できない");
+  for (const name of email.missingStacks)
+    fail(
+      "A9",
+      `申告した email 方式のスタック ${shownName(name)} が収集したリージョンに無い（teams:collect に --region を足すか、EmailStackName を直す）`,
+    );
   for (const role of teamRoles) {
     if (!role) continue; // 無いロールは A5〜A7 が出す
     const statements = Object.values(role.inline).flatMap((d) => list(d.Statement));
@@ -691,6 +760,29 @@ function checkSelfProtection(
       if (!covered("DenyAwsbridgeStackWrite", stack.id))
         fail("A9", `${at} の DenyAwsbridgeStackWrite にスタック ${shownName(stack.name)} が無い`);
   }
+}
+
+/** A10: 要求した停止と失効（パラメーターのファイルと、実スタックの値）が、実現している。 */
+function checkRequestedStop(
+  actual: Record<string, string>,
+  file: Wanted["parameterFile"],
+  providerExists: boolean,
+  fail: (id: string, reason: string) => void,
+): void {
+  const requested = [actual.RelayStop, typeof file === "object" ? file.RelayStop : undefined];
+  if (providerExists && requested.includes("chain"))
+    fail("A10", "chain を要求したのに OIDC プロバイダーが残っている");
+  if (file === undefined) return;
+  if (file === "unreadable") {
+    fail("A10", "パラメーターのファイルを読めないので、停止と失効の指定を確かめられない");
+    return;
+  }
+  for (const [name, byDefault] of Object.entries(EMERGENCY_PARAMETERS))
+    if (actual[name] !== (file[name] ?? byDefault))
+      fail(
+        "A10",
+        `スタックの ${name} がパラメーターのファイルと違う（書いた停止が効いていないか、そのファイルで更新すると停止が解ける）`,
+      );
 }
 
 /** 条件なしで全部を拒否する文か、停止と失効の文。 */

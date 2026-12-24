@@ -652,6 +652,12 @@ describe("用途の書き方の規則", () => {
     ).not.toThrow();
   });
 
+  it("既にある信頼元（IAM Roles Anywhere）の変更は書けない", () => {
+    expect(() => build((s) => statement(s).Action.push("rolesanywhere:UpdateTrustAnchor"))).toThrow(
+      TeamsConfigError,
+    );
+  });
+
   it("テンプレートの Deny の Action は、すべて書けない（大小を問わない）", () => {
     const mapping = loadTemplate(TEAM_TEMPLATE_PATH).Mappings.DenyActions;
     const inTemplate: string[] = Object.values(mapping).flatMap((m: Any) => m.Actions);

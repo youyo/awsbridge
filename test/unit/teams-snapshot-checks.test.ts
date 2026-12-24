@@ -1,9 +1,17 @@
 // 実状態の検査（A・C・W）。固定の snapshot を 1 か所ずつ壊して、その項目だけが出て、直すと消えることを見る。
+import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkAccess } from "../../scripts/teams/lib/access-checks";
 import { checkAws } from "../../scripts/teams/lib/aws-checks";
 import type { TeamsSources } from "../../scripts/teams/lib/build";
+import {
+  TEAM_STACK_PARAMETERS,
+  trimAccess,
+  trimAws,
+  trimWorker,
+} from "../../scripts/teams/lib/snapshot-fields";
 import { type Finding, formatFinding } from "../../scripts/teams/lib/static-checks";
+import { loadTeamTemplate } from "../../scripts/teams/lib/template";
 import { checkWorker } from "../../scripts/teams/lib/worker-checks";
 import {
   ACCOUNT_IDS,
@@ -18,11 +26,13 @@ import {
   inlineOf,
   MEMBERS,
   PROVIDER,
+  parameterFile,
   ROLE,
   roleOf,
   type Snapshot,
   snapshot,
   sources,
+  stackParameters,
   statementOf,
   workerBindings,
   writeSnapshot,
@@ -33,8 +43,14 @@ afterAll(cleanup);
 const NOW = Date.parse("2026-06-01T00:00:00Z");
 const seen: Finding[] = [];
 
-function check(s: Snapshot, src: TeamsSources | undefined = sources()) {
-  const input = { snapshotDir: writeSnapshot(s), sources: src };
+type Params = Record<string, string | undefined>;
+
+function run(s: Snapshot, src: TeamsSources | undefined, params?: Params) {
+  const input = {
+    snapshotDir: writeSnapshot(s),
+    sources: src,
+    ...(params === undefined ? {} : { params }),
+  };
   const findings = [
     ...checkAws(input, { now: () => NOW }),
     ...checkAccess(input),
@@ -42,6 +58,33 @@ function check(s: Snapshot, src: TeamsSources | undefined = sources()) {
   ];
   seen.push(...findings);
   return findings;
+}
+
+function check(s: Snapshot, src: TeamsSources | undefined = sources(), params?: Params) {
+  const findings = run(s, src, params);
+  // teams:collect が項目を絞って保存した形でも、同じ指摘が出る（絞ったせいで検査が緩まない）
+  expect(run(collected(s), src, params)).toEqual(findings);
+  return findings;
+}
+
+/** teams:collect が保存する形。 */
+function collected(s: Snapshot): Snapshot {
+  const trimmed = (file: Any, trim: (body: Any) => object) =>
+    file && {
+      ...Object.fromEntries(
+        ["snapshot", "kind", "formatVersion", "errors"]
+          .filter((k) => Object.hasOwn(file, k))
+          .map((k) => [k, file[k]]),
+      ),
+      ...trim(file),
+    };
+  const all = (files: Record<string, Any>, trim: (body: Any) => object) =>
+    Object.fromEntries(Object.entries(files).map(([k, v]) => [k, trimmed(v, trim)]));
+  return {
+    aws: all(s.aws, trimAws),
+    access: all(s.access, trimAccess),
+    worker: trimmed(s.worker, trimWorker),
+  };
 }
 
 /** FAIL を「ID アカウントかチーム」にして、重なりを除く。 */
@@ -403,16 +446,87 @@ describe("11.6-7: 停止と失効", () => {
     );
   });
 
-  it("全種類の停止中にプロバイダーが残っている → A1", () => {
-    breaks(
+  it("全種類の停止中にプロバイダーが残っている → A1・A10", () => {
+    const findings = breaks(
       (s) => {
         const provider = s.aws["stg-web"].providers[PROVIDER("stg-web")];
         s.aws["stg-web"] = awsSnapshot("stg-web", { RelayStop: "chain" });
         s.aws["stg-web"].providers[PROVIDER("stg-web")] = provider;
         s.aws["stg-web"].providerList.OpenIDConnectProviderList.push({ Arn: PROVIDER("stg-web") });
       },
-      ["A1 stg-web"],
+      ["A1 stg-web", "A10 stg-web"],
     );
+    expect(reasons(findings, "A10")).toContain(
+      "chain を要求したのに OIDC プロバイダーが残っている",
+    );
+  });
+});
+
+describe("A10: パラメーターのファイルと、実際の停止・失効の食い違い", () => {
+  const REVOKE = "2026-05-01T00:00:00Z";
+  /** 両方のアカウントのファイル。stg-web だけ override を足す。 */
+  const files = (override: Record<string, string> = {}): Params => ({
+    "prod-app": parameterFile(stackParameters("prod-app")),
+    "stg-web": parameterFile({ ...stackParameters("stg-web"), ...override }),
+  });
+  const stopped = (override: Record<string, string>) => {
+    const s = snapshot();
+    s.aws["stg-web"] = awsSnapshot("stg-web", override);
+    return s;
+  };
+
+  it("書いていない停止と失効は、テンプレートの既定（止めない）とみなす", () => {
+    expect(failed(check(snapshot(), sources(), files()))).toEqual([]);
+  });
+
+  it("停止と失効が、ファイルのとおりに効いていれば FAIL が無い", () => {
+    const stop = { RelayStop: "chain", RevokeIssuedBefore: REVOKE };
+    expect(failed(check(stopped(stop), sources(), files(stop)))).toEqual([]);
+  });
+
+  it("停止を書いたのに実スタックが止まっていない → A10", () => {
+    const findings = check(
+      snapshot(),
+      sources(),
+      files({ RelayStop: "chain", RevokeIssuedBefore: REVOKE }),
+    );
+    expect(failed(findings)).toEqual(["A10 stg-web"]);
+    expect(reasons(findings, "A10")).toContain("RelayStop");
+    expect(reasons(findings, "A10")).toContain("RevokeIssuedBefore");
+  });
+
+  it("ファイルが chain なのにプロバイダーが残っている → そのことも A10 で出す", () => {
+    const remains = "chain を要求したのに OIDC プロバイダーが残っている";
+    const chain = check(snapshot(), sources(), files({ RelayStop: "chain" }));
+    expect(failed(chain)).toEqual(["A10 stg-web"]);
+    expect(reasons(chain, "A10")).toContain(remains);
+    const readonly = check(snapshot(), sources(), files({ RelayStop: "readonly" }));
+    expect(reasons(readonly, "A10")).not.toContain(remains);
+  });
+
+  it("止まっているのに、ファイルは止めない → A10（そのファイルで更新すると停止が解ける）", () => {
+    const findings = check(stopped({ RelayStop: "readonly" }), sources(), files());
+    expect(failed(findings)).toEqual(["A10 stg-web"]);
+    expect(reasons(findings, "A10")).not.toContain("RevokeIssuedBefore");
+  });
+
+  it.each([
+    ["そのアカウントのファイルが無い", undefined],
+    ["JSON ではない", "{"],
+  ])("ファイルを渡したのに%s → A10", (_, source) => {
+    expect(failed(check(snapshot(), sources(), { ...files(), "stg-web": source }))).toEqual([
+      "A10 stg-web",
+    ]);
+  });
+
+  it("最後の更新が巻き戻ったスタックは、停止が効いていない可能性を A10 の WARN で出す", () => {
+    const s = snapshot();
+    s.aws["stg-web"].stacks.default.Stacks[0].StackStatus = "UPDATE_ROLLBACK_COMPLETE";
+    const findings = check(s);
+    expect(failed(findings)).toEqual([]);
+    const warned = findings.filter((f) => f.level === "WARN" && f.id === "A10");
+    expect(warned.map((f) => f.account)).toEqual(["stg-web"]);
+    expect(warned[0]?.reason).toContain("停止が効いていない可能性");
   });
 });
 
@@ -842,6 +956,160 @@ describe("A9: 自己保護の漏れ", () => {
   });
 });
 
+describe("A9: 申告した email 方式のスタックが見つからない", () => {
+  const stacks = (s: Snapshot) => s.aws["prod-app"].stacks.default.Stacks;
+
+  it("EmailStackName が別の名前で、実スタックは収集していないリージョンにある → A9", () => {
+    const findings = breaks(
+      (s) => {
+        s.aws["prod-app"] = awsSnapshot("prod-app", { EmailStackName: "wrong-name" });
+        s.aws["prod-app"].stacks.default.Stacks = stacks(s).slice(0, 1);
+      },
+      ["A9 prod-app"],
+      ["wrong-name"],
+    );
+    expect(reasons(findings, "A9")).toContain("--region");
+    expect(reasons(findings, "A9")).toContain("EmailStackName");
+  });
+
+  it("名前は合っていても、収集したリージョンに無ければ A9。リージョンを足すと消える", () => {
+    breaks((s) => stacks(s).splice(1, 1), ["A9 prod-app"], ["awsbridge-email"]);
+    breaks((s) => {
+      const [email] = stacks(s).splice(1, 1);
+      s.aws["prod-app"].stacks["eu-west-1"] = { Stacks: [email] };
+    }, []);
+  });
+
+  it("その名前のスタックが email 方式ではない → A9", () => {
+    breaks(
+      (s) => {
+        stacks(s)[1].Parameters = [];
+      },
+      ["A9 prod-app"],
+    );
+  });
+
+  it("名前にアカウント ID が混じっていたら、名前を出さない", () => {
+    const findings = breaks(
+      (s) => {
+        s.aws["prod-app"] = awsSnapshot("prod-app", {
+          EmailStackName: `email-${ACCOUNT_IDS["prod-app"]}`,
+        });
+        stacks(s).splice(1, 1);
+      },
+      ["A9 prod-app"],
+    );
+    expect(reasons(findings, "A9")).toContain("スタック ?");
+  });
+});
+
+describe("A5: アカウント全体を信頼する余分なロール", () => {
+  const root = `arn:aws:iam::${ACCOUNT_IDS["stg-web"]}:root`;
+  const relay = ROLE("stg-web", RELAY);
+  const add = (s: Snapshot, name: string, principal: unknown, condition?: unknown) =>
+    s.aws["stg-web"].authorizationDetails.RoleDetailList.push({
+      Path: "/",
+      RoleName: name,
+      Arn: ROLE("stg-web", name, ""),
+      AssumeRolePolicyDocument: {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Principal: principal,
+            Action: "sts:AssumeRole",
+            ...(condition === undefined ? {} : { Condition: condition }),
+          },
+        ],
+      },
+      RolePolicyList: [],
+      AttachedManagedPolicies: [],
+    });
+  const warnings = (findings: Finding[]) =>
+    findings.filter((f) => f.id === "A5" && f.level === "WARN");
+
+  it.each<[string, unknown, unknown?]>([
+    ["root", { AWS: root }],
+    ["一覧の中の root", { AWS: [ROLE("stg-web", "someone", ""), root] }],
+    ["アカウント ID だけ", { AWS: ACCOUNT_IDS["stg-web"] }],
+    ["AWS の *", { AWS: "*" }],
+    ["*", "*"],
+    ["関係の無い条件", { AWS: root }, { StringEquals: { "sts:ExternalId": "x" } }],
+    [
+      "中継ロールにも合うパターン",
+      { AWS: root },
+      {
+        ArnLike: { "aws:PrincipalArn": `arn:aws:iam::${ACCOUNT_IDS["stg-web"]}:role/awsbridge/*` },
+      },
+    ],
+    [
+      "中継ロールを除かない否定",
+      { AWS: root },
+      { ArnNotEquals: { "aws:PrincipalArn": ROLE("stg-web", "someone", "") } },
+    ],
+    [
+      "判断できない演算子",
+      { AWS: root },
+      { "ForAllValues:StringEquals": { "aws:PrincipalArn": ROLE("stg-web", "someone", "") } },
+    ],
+    [
+      "判断できない変数",
+      { AWS: root },
+      { StringLike: { "aws:PrincipalArn": "arn:aws:iam::*:role/$" + "{aws:PrincipalTag/x}" } },
+    ],
+  ])("%s → WARN だけ", (_, principal, condition) => {
+    const s = snapshot();
+    add(s, "open-role", principal, condition);
+    const findings = check(s);
+    expect(failed(findings)).toEqual([]);
+    expect(warnings(findings).map((f) => f.account)).toEqual(["stg-web"]);
+    expect(warnings(findings)[0]?.reason).toMatch(/1 件.*open-role/);
+  });
+
+  it.each<[string, unknown, unknown?]>([
+    ["別のアカウントの root", { AWS: "arn:aws:iam::999988887777:root" }],
+    ["サービス", { Service: "ec2.amazonaws.com" }],
+    [
+      "ほかのロールだけに限る条件",
+      { AWS: root },
+      { ArnEquals: { "AWS:principalarn": ROLE("stg-web", "someone", "") } },
+    ],
+    [
+      "中継ロールのパスを除く条件",
+      { AWS: root },
+      {
+        ArnNotLike: {
+          "aws:PrincipalArn": `arn:aws:iam::${ACCOUNT_IDS["stg-web"]}:role/awsbridge/*`,
+        },
+      },
+    ],
+  ])("%s → 何も出ない", (_, principal, condition) => {
+    const s = snapshot();
+    add(s, "closed-role", principal, condition);
+    const findings = check(s);
+    expect(failed(findings)).toEqual([]);
+    expect(warnings(findings)).toEqual([]);
+  });
+
+  it("条件で中継ロールを名指しするロールは、これまでどおり FAIL で、WARN には数えない", () => {
+    const s = snapshot();
+    add(s, "named", { AWS: root }, { StringEquals: { "aws:PrincipalArn": relay } });
+    const findings = check(s);
+    expect(failed(findings)).toEqual(["A5 stg-web"]);
+    expect(warnings(findings)).toEqual([]);
+  });
+
+  it("多くても 1 件にまとめ、件数と先頭の数件の名前だけを出す", () => {
+    const s = snapshot();
+    for (let i = 9; i >= 1; i--) add(s, `open-${i}`, { AWS: root });
+    const found = warnings(check(s));
+    expect(found).toHaveLength(1);
+    expect(found[0]?.reason).toContain("9 件");
+    expect(found[0]?.reason).toContain("open-1, open-2, open-3");
+    expect(found[0]?.reason).not.toContain("open-9");
+  });
+});
+
 describe("スタックのパラメーターと設定の食い違い", () => {
   it.each([
     ["McpWorkerId", "another-worker", "A3"],
@@ -969,6 +1237,71 @@ describe("11.4: Worker", () => {
     const s = snapshot();
     change(s);
     expect(failed(check(s)).filter((f) => f.startsWith("W"))).toContain("W1");
+  });
+});
+
+describe("保存する項目の一覧", () => {
+  it("チーム方式のスタックは、テンプレートのパラメーターをすべて残す", () => {
+    const template = loadTeamTemplate(
+      readFileSync(
+        new URL("../../infra/aws/awsbridge-team.yaml", import.meta.url).pathname,
+        "utf8",
+      ),
+    );
+    expect([...TEAM_STACK_PARAMETERS].sort()).toEqual(Object.keys(template.Parameters).sort());
+  });
+
+  it("形の分からない値は、落とさずに FAIL になる形で残す", () => {
+    const changes: ((s: Snapshot) => void)[] = [
+      (s) => {
+        s.aws["stg-web"].stacks.default.Stacks.push({
+          ...s.aws["stg-web"].stacks.default.Stacks[0],
+          Parameters: [{ ParameterKey: "Other" }],
+        });
+      },
+      (s) => {
+        s.aws["stg-web"].authorizationDetails.RoleDetailList.push("x");
+      },
+      (s) => {
+        s.aws["stg-web"].authorizationDetails.RoleDetailList[0].RolePolicyList = "x";
+      },
+      (s) => {
+        s.aws["stg-web"].stacks.default.Stacks = {};
+      },
+    ];
+    for (const change of changes) {
+      const s = snapshot();
+      change(s);
+      // 文面は変わりうるが、FAIL になる項目は同じ
+      expect(failed(run(s, sources()))).toContain("A1 stg-web");
+      expect(failed(run(collected(s), sources()))).toEqual(failed(run(s, sources())));
+    }
+    const [app, policy] = [
+      (s: Snapshot) => (s.access[CF_ACCOUNT] as Any).apps[0],
+      (s: Snapshot) => Object.values<Any>((s.access[CF_ACCOUNT] as Any).policies)[0],
+    ];
+    const access: [string, (s: Snapshot) => void][] = [
+      ["C5", (s) => app(s).destinations.push("x")],
+      ["C5", (s) => app(s).destinations.push({ type: "private", hostname: "x" })],
+      [
+        "C5",
+        (s) => {
+          app(s).destinations = "x";
+        },
+      ],
+      ["C1", (s) => app(s).policies.push("x")],
+      [
+        "C2",
+        (s) => {
+          policy(s).exclude = "x";
+        },
+      ],
+    ];
+    for (const [id, change] of access) {
+      const s = snapshot();
+      change(s);
+      expect(failed(check(s)).some((f) => f.startsWith(`${id} `))).toBe(true);
+    }
   });
 });
 

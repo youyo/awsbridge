@@ -136,6 +136,7 @@ export const SEVEN_DENY_ACTIONS = {
     "rolesanywhere:CreateTrustAnchor",
     "rolesanywhere:CreateProfile",
     "rolesanywhere:UpdateProfile",
+    "rolesanywhere:UpdateTrustAnchor",
     "rolesanywhere:EnableTrustAnchor",
     "rolesanywhere:EnableProfile",
     "cognito-identity:GetOpenIdTokenForDeveloperIdentity",
