@@ -23,7 +23,7 @@ Description: >-
 #
 # To add a kind (or a custom team role, which must be a kind of its own or belong to one), add all of these here:
 #   parameters (audience, teams, role name) and the Rules that keep every audience different;
-#   conditions "installed", "active" and "stop"; the provider's ClientIdList; the relay role's Audiences, RoleArns
+#   conditions "installed" and "stop"; the provider's ClientIdList; the relay role's Audiences, RoleArns
 #   and per-kind Deny; the team role with AwsbridgeDenies; its stop and revoke policies; the output.
 # There is deliberately no parameter for ARNs of roles created elsewhere: the relay role reaches only roles of this
 # stack, so stop, revocation and self-protection cover everything it can reach.
@@ -36,7 +36,7 @@ Description: >-
 #   AWS MCP server with it.
 # - Do not enable the power user role in the Organizations management account, a StackSets delegated administrator
 #   account, or the administrator account of a self-managed StackSet. This template cannot check that.
-# - Nothing else in the account may use the same Cloudflare issuer: stopping removes audiences, or the provider.
+# - Nothing else in the account may use the same Cloudflare issuer: RelayStop=chain removes the provider.
 #
 # UNVERIFIED AWS behaviour is marked "UNVERIFIED (U..)" at the place to change. A wrong assumption fails closed (access is
 # refused), except for U39 (a Deny might not cover an action) and U29 (a stop might be slow or incomplete).
@@ -245,17 +245,9 @@ Conditions:
       - Fn::Or:
           - Condition: StopRelay
           - Fn::Equals: [{ Ref: RelayStop }, poweruser]
-  # Which audiences the provider accepts.
-  ReadOnlyActive:
-    Fn::Not: [{ Condition: StopReadOnly }]
-  PowerUserActive:
-    Fn::And:
-      - Condition: HasPowerUser
-      - Fn::Not: [{ Condition: StopPowerUser }]
-  HasActiveKind:
-    Fn::Or:
-      - Condition: ReadOnlyActive
-      - Condition: PowerUserActive
+  # Only chain touches the provider.
+  KeepProvider:
+    Fn::Not: [{ Condition: StopRelay }]
   Revoke:
     Fn::Not: [{ "Fn::Equals": [{ Ref: RevokeIssuedBefore }, ""] }]
   RevokePowerUser:
@@ -413,14 +405,12 @@ Resources:
   # UNVERIFIED (U0): registering this issuer without a thumbprint, and that the token has no azp claim
   # (IAM would then compare azp instead of aud).
   #
-  # Stopping a kind removes its audience here, which also stops roles outside this stack that trust the provider.
-  # When no kind is left, the provider itself is removed instead of leaving ClientIdList empty or using a dummy value:
-  # whether an empty list is accepted is unverified (U29 a/h), and if it were rejected, the whole update would roll
-  # back together with the stop policies below. CloudFormation removes the provider after those policies are in place,
-  # so the main stop (Deny on every role) does not depend on it. UNVERIFIED (U29 b): removing and restoring it.
+  # Stopping one kind does not touch the provider: if changing it failed, the stop policy would roll back with it.
+  # chain removes the provider, which also stops roles outside this stack that trust it. CloudFormation removes it
+  # after the stop policies are in place, so they do not depend on it. UNVERIFIED (U29 b): removing and restoring it.
   CloudflareOidcProvider:
     Type: AWS::IAM::OIDCProvider
-    Condition: HasActiveKind
+    Condition: KeepProvider
     Metadata:
       cfn-lint:
         config:
@@ -430,8 +420,8 @@ Resources:
       Url:
         Fn::Sub: "https://oidc.cloudflare.com/accounts/${CloudflareAccountId}"
       ClientIdList:
-        - Fn::If: [ReadOnlyActive, { Ref: ReadOnlyAudience }, { Ref: AWS::NoValue }]
-        - Fn::If: [PowerUserActive, { Ref: PowerUserAudience }, { Ref: AWS::NoValue }]
+        - Ref: ReadOnlyAudience
+        - Fn::If: [HasPowerUser, { Ref: PowerUserAudience }, { Ref: AWS::NoValue }]
       Tags:
         - Key: project
           Value: awsbridge
@@ -470,7 +460,7 @@ Resources:
           # Ref orders the creation. While the provider is removed (stop), the same ARN is written as text.
           - ProviderArn:
               Fn::If:
-                - HasActiveKind
+                - KeepProvider
                 - Ref: CloudflareOidcProvider
                 - Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}"
             Audiences:
@@ -979,6 +969,8 @@ Resources:
 
   # Stop: existing sessions of the stopped roles lose every permission, whenever they were issued.
   # The policy names are fixed because emergency scripts use them. Never add other statements to these policies.
+  # Stopping one kind adds its stop policy and changes nothing else. It does not reach roles outside this stack: use
+  # chain when IAM may have been altered or an unknown role may trust the provider.
   # UNVERIFIED (U29): how long it takes to apply.
   RelayStopPolicy:
     Type: AWS::IAM::RolePolicy
@@ -1121,7 +1113,7 @@ Outputs:
     Value:
       Fn::GetAtt: [PowerUserTeamRole, Arn]
   OidcProviderArn:
-    Condition: HasActiveKind
+    Condition: KeepProvider
     Description: ARN of the IAM OIDC provider for the Cloudflare issuer.
     Value:
       Ref: CloudflareOidcProvider

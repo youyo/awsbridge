@@ -745,13 +745,31 @@ describe("どの条件の組み合わせでも成り立つこと", () => {
     });
   });
 
-  it("プロバイダーは、動いている種類の aud だけを持ち、1 つも無ければ置かない", () => {
+  it("プロバイダーは置いた種類の aud を持ち、変わるのは chain（消える）と EnablePowerUser だけ", () => {
     forEachCombination((r, c, label) => {
-      const active = kindsOf(c).filter((k) => !stoppedKinds(c).includes(k));
-      expect(r.resources.CloudflareOidcProvider?.Properties.ClientIdList, label).toEqual(
-        active.length ? active.map((k) => AUD[k]) : undefined,
+      const expected = render(c.power ? POWER : {}).resources.CloudflareOidcProvider;
+      expect(expected?.Properties.ClientIdList).toEqual(kindsOf(c).map((k) => AUD[k]));
+      expect(r.resources.CloudflareOidcProvider, label).toEqual(
+        c.stop === "chain" ? undefined : expected,
       );
     });
+  });
+
+  it("種類を選ぶ停止で増えるのは停止のポリシーだけで、ほかのリソースは 1 つも変わらない", () => {
+    const cases = COMBINATIONS.filter((c) => c.stop === "readonly" || c.stop === "poweruser");
+    expect(cases).toHaveLength(64);
+    for (const c of cases) {
+      const label = JSON.stringify(c);
+      const before = render(paramsOf({ ...c, stop: "none" }));
+      const after = render(paramsOf(c));
+      const added = Object.keys(after.resources).filter((id) => !(id in before.resources));
+      const policy = c.stop === "readonly" ? "ReadOnlyTeamStopPolicy" : "PowerUserTeamStopPolicy";
+      // poweruser の無いアカウントで poweruser を止めても、何も起きない
+      expect(added, label).toEqual(c.stop === "poweruser" && !c.power ? [] : [policy]);
+      const rest = Object.entries(after.resources).filter(([id]) => !added.includes(id));
+      expect(Object.fromEntries(rest), label).toEqual(before.resources);
+      expect(after.outputs, label).toEqual(before.outputs);
+    }
   });
 });
 
@@ -873,12 +891,13 @@ describe("引き受けの評価", () => {
     }
   });
 
-  it("片方の種類だけを止めても、もう一方は 1 段目・2 段目・利用のどれも変わらない", () => {
+  it("片方の種類だけを止めると、その種類は何もできず、もう一方は 1 段目・2 段目・利用のどれも変わらない", () => {
     for (const stop of KINDS) {
       const other = stop === "readonly" ? "poweruser" : "readonly";
       const before = render(POWER);
       const r = render({ ...POWER, RelayStop: stop });
-      expect(canEnterRelay(r, { aud: AUD[stop] })).toBe(false);
+      // 止めた種類も引き受けまでは通る。その先は、チーム用ロールの Deny が全部止める
+      expect(canEnterRelay(r, { aud: AUD[stop] })).toBe(true);
       expect(canEnterRelay(r, { aud: AUD[other] })).toBe(true);
       expect(canAssumeTeamRole(r, AUD[other], other)).toBe(true);
       expect(inlinePolicies(r, ROLE_ID[other])).toEqual(inlinePolicies(before, ROLE_ID[other]));
@@ -888,8 +907,11 @@ describe("引き受けの評価", () => {
         resource: "*",
         context: { "aws:CalledViaAWSMCP": MCP },
       };
-      expect(isDenied(statementsOf(r, ROLE_ID[stop]), use)).toBe(true);
-      expect(isDenied(statementsOf(r, ROLE_ID[other]), use)).toBe(false);
+      const gsc = { action: "sts:GetScopedCredentials", resource: "*", context: {} };
+      for (const req of [use, gsc]) {
+        expect(isDenied(statementsOf(r, ROLE_ID[stop]), req), req.action).toBe(true);
+        expect(isDenied(statementsOf(r, ROLE_ID[other]), req), req.action).toBe(false);
+      }
     }
   });
 
