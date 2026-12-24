@@ -185,6 +185,7 @@ export function createTeamsHandler(
     if (Object.keys(bundle.teams).length === 0) return notFound();
 
     // issuer のホストは、STS が読むために Access の外に開けてある。そこからはチームの入口に入れない
+    // 未確認: 実物の配置でも、このホストの拒否と、割り当ての変更・除名が、次の要求から効くこと
     const issuerHost = hostnameOf(env.ISSUER);
     if (!issuerHost) {
       console.error("config: ISSUER missing or invalid");
@@ -301,14 +302,30 @@ export function createTeamsHandler(
     // 未確認: 受け手が切れると request.signal が発火することに頼っている（互換フラグ enable_request_signal が要る）。
     // 発火しなければ、次に本文を書いたときか、枠の期限で戻る
     const giveBack = leaseReturner(deps.limiter, target.accountAlias, acquired.leaseId, ctx);
-    if (request.signal.aborted) giveBack();
-    else request.signal.addEventListener("abort", giveBack, { once: true });
+    // 切れた要求の上流への通信は、返した枠の外に残さず止める。
+    // 手元の workerd では、request.signal を fetch にそのまま渡しても通信が止まらなかったので、中継用の signal を別に作る
+    // 未確認: 本番でも、応答の前の切断で request.signal が発火すること
+    const upstreamAbort = new AbortController();
+    const disconnected = () => {
+      upstreamAbort.abort();
+      giveBack();
+    };
+    if (request.signal.aborted) disconnected();
+    else request.signal.addEventListener("abort", disconnected, { once: true });
     try {
       const credentials = await deps.chain.getChild({ email, team, target }, ctx);
       trace.issueId = credentials.issueId;
       // 枠はもう返しているので、上流には送らない
       if (request.signal.aborted) return reject(trace, "temporarily_unavailable", 503);
-      const response = await relay(request, env, { credentials, target, body, rpc, listing });
+      const { signal } = upstreamAbort;
+      const response = await relay(request, env, {
+        credentials,
+        target,
+        body,
+        rpc,
+        listing,
+        signal,
+      });
       trace.result = "relayed";
       return notifyEnd(response, request.signal, giveBack);
     } catch (e) {
@@ -328,6 +345,7 @@ export function createTeamsHandler(
       body: string | undefined;
       rpc: unknown;
       listing: { default: string };
+      signal: AbortSignal;
     },
   ): Promise<Response> {
     const region = env.AWS_MCP_REGION ?? "us-east-1";
@@ -342,6 +360,7 @@ export function createTeamsHandler(
       ...(o.rpc !== undefined ? { rpc: o.rpc } : {}),
       profiles: { default: o.listing.default, profiles: {} },
       toolsListText: TEAM_TOOLS_LIST_TEXT,
+      signal: o.signal,
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
   }

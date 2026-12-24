@@ -27,6 +27,8 @@ export interface ProxyOptions {
   /** tools/list に足す説明文の差し替え。profiles を指定したときだけ使う。 */
   toolsListText?: ToolsListText;
   fetch?: typeof fetch;
+  /** 指定すると、中断されたら上流へ送らず、送った後なら通信を止める。 */
+  signal?: AbortSignal;
 }
 
 const FORWARD_REQUEST_HEADERS = [
@@ -159,8 +161,16 @@ export async function proxyToAwsMcp(request: Request, opts: ProxyOptions): Promi
     return badGateway();
   }
 
+  // 署名を待つ間に中断されていたら送らない
+  if (opts.signal?.aborted) {
+    console.error("proxy: aborted");
+    return badGateway();
+  }
+
   try {
-    const upstream = await doFetch(signed);
+    const upstream = await (opts.signal
+      ? doFetch(signed, { signal: opts.signal })
+      : doFetch(signed));
     if (rewrite && opts.profiles && listRpc) {
       // params.cursor がある（2 ページ目以降）ときは list_aws_profiles を追加しない
       const params = listRpc.params;
@@ -184,7 +194,7 @@ export async function proxyToAwsMcp(request: Request, opts: ProxyOptions): Promi
       headers: outHeaders,
     });
   } catch {
-    console.error("proxy: fetch_failed");
+    console.error(opts.signal?.aborted ? "proxy: aborted" : "proxy: fetch_failed");
     return badGateway();
   }
 }

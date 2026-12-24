@@ -541,3 +541,79 @@ describe("proxyToAwsMcp: tools/list への aws_profile 注入", () => {
     expect(calls[0]?.headers.get("accept")).toBe("application/json, text/event-stream");
   });
 });
+
+describe("proxyToAwsMcp: 中断の signal", () => {
+  const post = () =>
+    new Request("https://bridge.example.com/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rpc,
+    });
+
+  /** 送った引数をそのまま記録する。 */
+  function recording() {
+    const calls: [RequestInfo | URL, RequestInit | undefined][] = [];
+    const fn = (async (...args: [RequestInfo | URL, RequestInit?]) => {
+      calls.push(args as [RequestInfo | URL, RequestInit | undefined]);
+      return new Response("{}", { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    return { fn, calls };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("signal を指定しなければ、fetch には署名した Request だけを渡す", async () => {
+    const { fn, calls } = recording();
+    await proxyToAwsMcp(post(), opts(fn));
+    expect(calls[0]).toHaveLength(1);
+  });
+
+  it("signal を指定すれば、fetch に同じ signal を渡し、署名・本文・redirect は変わらない", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-02T03:04:05Z"));
+    const { signal } = new AbortController();
+    const without = recording();
+    const withSignal = recording();
+    await proxyToAwsMcp(post(), opts(without.fn));
+    await proxyToAwsMcp(post(), opts(withSignal.fn, { signal }));
+    expect(withSignal.calls[0]?.[1]?.signal).toBe(signal);
+
+    const sent = ([input, init]: [RequestInfo | URL, RequestInit | undefined]) =>
+      new Request(input, init);
+    const a = sent(without.calls[0] as [RequestInfo | URL, RequestInit | undefined]);
+    const b = sent(withSignal.calls[0] as [RequestInfo | URL, RequestInit | undefined]);
+    expect([...b.headers]).toEqual([...a.headers]);
+    expect(b.headers.get("authorization")).toContain("AWS4-HMAC-SHA256");
+    expect(await b.text()).toBe(await a.text());
+    expect(b.redirect).toBe("manual");
+  });
+
+  it("署名している間に中断されたら、上流に送らない", async () => {
+    const logged: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => void logged.push(a.join(" ")));
+    const { fn, calls } = recording();
+    const controller = new AbortController();
+    const pending = proxyToAwsMcp(post(), opts(fn, { body: rpc, signal: controller.signal }));
+    controller.abort();
+    expect((await pending).status).toBe(502);
+    expect(calls).toHaveLength(0);
+    expect(logged).toEqual(["proxy: aborted"]);
+  });
+
+  it("中断で fetch が失敗したら 502 で、種別だけをログに出す", async () => {
+    const logged: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...a) => void logged.push(a.join(" ")));
+    const controller = new AbortController();
+    const fn = (async () => {
+      controller.abort();
+      throw new Error(`aborted ${upstreamUrl} ${credentials.secretAccessKey}`);
+    }) as typeof fetch;
+    const res = await proxyToAwsMcp(post(), opts(fn, { signal: controller.signal }));
+    expect(res.status).toBe(502);
+    expect(await res.text()).toBe("Bad Gateway");
+    expect(logged).toEqual(["proxy: aborted"]);
+  });
+});

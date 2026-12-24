@@ -125,16 +125,17 @@ export class AccountLimitCore {
     );
     this.refilledAt = now;
 
+    // タイマーが遅れても期限切れの要求を通さないよう、受け入れる前に除く
+    for (const waiter of this.queue.filter((w) => w.deadline <= now)) {
+      this.queue = this.queue.filter((w) => w !== waiter);
+      waiter.resolve(this.rejection());
+    }
     for (const waiter of [...this.queue]) {
       // チーム・利用者の上限で止まる要求は飛ばし、ほかの要求を止めない
       if (!this.canAdmit(waiter.request)) continue;
       this.queue = this.queue.filter((w) => w !== waiter);
       this.admit(waiter.request);
       waiter.resolve({ ok: true, leaseId: waiter.request.leaseId });
-    }
-    for (const waiter of this.queue.filter((w) => w.deadline <= now)) {
-      this.queue = this.queue.filter((w) => w !== waiter);
-      waiter.resolve(this.rejection());
     }
   }
 

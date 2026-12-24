@@ -10,7 +10,13 @@ import { exportJWK, generateKeyPair } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { READONLY_CHILD_POLICY } from "../../src/teams/constants";
 import type { TeamsBundle } from "../../src/teams/types";
-import { ROOT, startTeamWorker, type Worker } from "./fixtures/dev-server";
+import {
+  ROOT,
+  startDirectTeamWorker,
+  startTeamWorker,
+  type TeamWorkerOptions,
+  type Worker,
+} from "./fixtures/dev-server";
 import {
   AWS_ERROR_TEXT,
   CF_ACCOUNT_ID,
@@ -51,6 +57,8 @@ let fakes: Fakes;
 let bundle: TeamsBundle;
 let teams: Worker;
 let coexist: Worker | undefined;
+/** チームだけの Worker の起動の指定（保存先を替えて、別の起動にも使う） */
+let teamOnly: TeamWorkerOptions;
 /** 利用者に返した本文。最後に、秘密や AWS の文面が無いことを見る */
 const responses: string[] = [];
 
@@ -89,13 +97,14 @@ beforeAll(async () => {
     mkdirSync(dir);
     return dir;
   };
-  teams = await startTeamWorker({
+  teamOnly = {
     dir: workdir("team-only"),
     name: "awsbridge-team-e2e",
     bundlePath,
     profiles: {},
     vars,
-  });
+  };
+  teams = await startTeamWorker(teamOnly);
   coexist = await startTeamWorker({
     dir: workdir("coexist"),
     name: "awsbridge-team-coexist-e2e",
@@ -471,18 +480,18 @@ async function holdStream(email: string, signal?: AbortSignal) {
 }
 
 /** 枠が返るまで（最大 10 秒）繰り返す。返らなければ、最後の 429 を返す。 */
-async function untilAdmitted() {
+async function untilAdmitted(base?: string) {
   const deadline = Date.now() + 10_000;
   for (;;) {
-    const res = await call("team-l", "lena@example.com", tool());
+    const res = await call("team-l", "lena@example.com", tool(), base ? { base } : {});
     if (res.status !== 429 || Date.now() > deadline) return res;
     await new Promise((r) => setTimeout(r, 200));
   }
 }
 
-const expectOverloaded = async () => {
+const expectOverloaded = async (base?: string) => {
   const m = mark();
-  const res = await call("team-l", "lena@example.com", tool());
+  const res = await call("team-l", "lena@example.com", tool(), base ? { base } : {});
   expect(res.status, res.text).toBe(429);
   expect(res.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
   expect(res.json).toEqual({
@@ -517,6 +526,44 @@ describe("流量制御（同時 1 のアカウント）", () => {
       expect(res.status, res.text).toBe(200);
       await expect.poll(() => fakes.openStreams(), { timeout: 5000 }).toBe(0);
     } finally {
+      fakes.endStreams();
+    }
+  });
+});
+
+describe("流量制御（クライアントの切断が Worker に届く起動）", () => {
+  let direct: Awaited<ReturnType<typeof startDirectTeamWorker>> | undefined;
+  beforeAll(async () => {
+    const dir = join(tmp, "direct");
+    mkdirSync(dir);
+    direct = await startDirectTeamWorker({ ...teamOnly, dir, name: "awsbridge-team-direct-e2e" });
+  });
+  afterAll(async () => {
+    await direct?.stop();
+  });
+
+  it("上流がヘッダーを返す前にクライアントが切れたら、上流の通信も切れて、枠が返る", async () => {
+    const base = direct?.base as string;
+    // 手元の workerd は、書き込む前の切断を FIN では知れないので、接続をリセット（RST）して切る
+    const req = httpRequest(`${base}/t/team-l/mcp?e2e-background`, {
+      method: "POST",
+      agent: false,
+      headers: {
+        "content-type": "application/json",
+        "cf-access-jwt-assertion": await fakes.accessJwt("lee@example.com", "e2e-aud-team-l"),
+      },
+    });
+    req.on("error", () => {});
+    req.end(JSON.stringify(rpc("e2e/header-hold")));
+    try {
+      await expect.poll(() => fakes.openStreams(), { timeout: 5000 }).toBe(1);
+      await expectOverloaded(base);
+      req.socket?.resetAndDestroy();
+      await expect.poll(() => fakes.openStreams(), { timeout: 5000 }).toBe(0);
+      const res = await untilAdmitted(base);
+      expect(res.status, res.text).toBe(200);
+    } finally {
+      req.destroy();
       fakes.endStreams();
     }
   });

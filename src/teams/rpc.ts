@@ -54,6 +54,7 @@ export function denyMembership(s: RpcShape, r: Exclude<MembershipResult, "member
   let status: number;
   if (r === "not_member") {
     // id を返せる形は 200、返せない形は 403
+    // 未確認: 200 の JSON-RPC エラーなら、クライアントとポータルの接続が切れないことに頼っている
     const hasId = s.kind === "request" || (s.kind === "batch" && s.ids.length > 0);
     status = hasId ? 200 : 403;
   } else {

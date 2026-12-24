@@ -2,6 +2,7 @@
 import type { AccountLimits } from "./types";
 
 // ---- 認証情報の連鎖の期間（秒） ----
+// 未確認: 子の認証情報が、指定した期間で切れ、親の SourceIdentity と発行時刻を引き継ぐことに頼っている
 export const SESSION_SECONDS = 900; // 1 段目と親の期間
 export const CHILD_MAX_SECONDS = 600; // readonly の子の最長
 export const CHILD_MIN_SECONDS = 300; // readonly の子の最短
@@ -25,6 +26,7 @@ export const POLICY_WARN_CHARS = 1843; // 上限の 90%
 export const SESSION_TOKEN_UTILIZATION_WARN = 90; // % 以上でログに警告
 
 /** 子の Policy の最後に必ず置く文。 */
+// 未確認: AWS MCP 経由の呼び出しと、サービスが代わりに呼ぶ下流の呼び出しが、この Deny に当たらないことに頼っている
 export const DENY_OUTSIDE_AWS_MCP_STATEMENT = {
   Sid: "DenyOutsideAwsMcpChild",
   Effect: "Deny",
@@ -46,6 +48,7 @@ export const MEMBERSHIP_STALE_SECONDS = 1800; // 失敗が続くとき、前回�
 export const MEMBERSHIP_API_TIMEOUT_SECONDS = 10;
 
 // ---- 流量制御 ----
+// 未確認: この既定が、AWS MCP と STS の上限より先に効くことに頼っている
 export const DEFAULT_ACCOUNT_LIMITS: Readonly<AccountLimits> = {
   ratePerSecond: 5,
   burst: 5,

@@ -51,6 +51,10 @@ function fakeClock() {
       await flush();
     },
     pendingTimers: () => timers.size,
+    /** タイマーを動かさずに時刻だけ進める（タイマーが遅れたとき）。 */
+    stall(ms: number) {
+      time += ms;
+    },
   };
 }
 
@@ -239,6 +243,30 @@ describe("AccountLimitCore: 待ち行列", () => {
     core.release(head.leaseId);
     core.release(holder.leaseId);
     await flush();
+    expect(next.value?.ok).toBe(true);
+  });
+
+  it("タイマーが遅れても、待ちの期限を過ぎた要求は返却で空いた枠に入れない", async () => {
+    const { clock, core } = await warmCore();
+    const holder = request({ limits });
+    await core.acquire(holder);
+    const late = await now(core.acquire(request({ limits })));
+    clock.stall(limits.queueWaitMs);
+    core.release(holder.leaseId);
+    await flush();
+    expect(late.value?.ok).toBe(false);
+    // 期限切れの要求が枠を取っていなければ、次はすぐ通る
+    expect((await now(core.acquire(request({ limits })))).value?.ok).toBe(true);
+  });
+
+  it("タイマーが遅れても、後から来た要求の前に期限切れの要求を拒否する", async () => {
+    const { clock, core } = await warmCore();
+    const rate = { ...LOOSE, ratePerSecond: 1, burst: 1, queueWaitMs: 500 };
+    await core.acquire(request({ limits: rate }));
+    const late = await now(core.acquire(request({ limits: rate })));
+    clock.stall(1000); // トークンはたまるが、待ちの期限は過ぎている
+    const next = await now(core.acquire(request({ limits: rate })));
+    expect(late.value?.ok).toBe(false);
     expect(next.value?.ok).toBe(true);
   });
 

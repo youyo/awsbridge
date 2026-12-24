@@ -66,6 +66,11 @@ export default {
       );
       return new Response("ok");
     }
+    // 背景の処理が残っている要求を作る。残っている間は、切断の後も要求の文脈が壊されず、
+    // 止めていない上流への通信は生き続ける
+    if (url.searchParams.has("e2e-background")) {
+      ctx.waitUntil(new Promise((r) => setTimeout(r, 15_000)));
+    }
     return entry.fetch(request, env, ctx);
   },
 } satisfies ExportedHandler<E2eEnv>;

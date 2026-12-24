@@ -327,6 +327,7 @@ export interface CredentialChainDeps {
   newIssueId?: () => string;
 }
 
+// 未確認: 1 段目と親を使い回す回数で、STS と oidc_tokens の枠が足りることに頼っている
 /** 要求 1 件分の値と鍵。鍵は、値に区切りの文字があっても混ざらないように配列の JSON にする。 */
 interface Job {
   req: CredentialRequest;
@@ -367,6 +368,7 @@ class Chain implements CredentialChain {
   async getChild(req: CredentialRequest, ctx: WaitUntil): Promise<ChildCredentials> {
     const { email, team, target } = req;
     const { profile, roleArn, accountAlias } = target;
+    // 未確認: 実物の同時の要求でも、この鍵で利用者・チーム・アカウント・用途が混ざらないこと
     const job: Job = {
       req,
       ctx,
@@ -411,6 +413,7 @@ class Chain implements CredentialChain {
   }
 
   /** 要求ごとに取り、保存しない。鍵は、一時的な失敗の後の間隔にだけ使う。 */
+  // 未確認: 要求ごとに STS を 1 回呼ぶ遅れが、使ううえで受け入れられることに頼っている
   async #poweruserChild(
     job: Job,
     policy: string,
@@ -620,6 +623,7 @@ class Chain implements CredentialChain {
     requestId: string | undefined,
   ): Promise<void> {
     const { accountAlias, profile } = req.target;
+    // 未確認: この行の issue_id が CloudTrail のセッション名と結び付き、後から追えることに頼っている
     console.log(
       `sts: issued stage=${stage} issue_id=${issueId} user=${await hashedUser(req.email)} team=${req.team} account=${accountAlias} role=${kind} profile=${profile.name} request_id=${requestId ?? "-"}`,
     );

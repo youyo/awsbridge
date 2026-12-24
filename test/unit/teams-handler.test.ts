@@ -749,6 +749,53 @@ describe("枠の返却", () => {
     expect(t.steps).toEqual([...ISSUED, "release"]);
   });
 
+  it("上流がヘッダーを返す前に要求が切れたら、上流の通信も止めて 1 回だけ返す", async () => {
+    const t = setup();
+    t.world.upstream = (sent) =>
+      new Promise((_resolve, reject) => {
+        sent.signal.addEventListener("abort", () =>
+          reject(new Error(`aborted ${sent.url} ${CHILD.secretAccessKey}`)),
+        );
+      });
+    const controller = new AbortController();
+    const pending = t.send({ signal: controller.signal });
+    await vi.waitFor(() => expect(t.seen.upstream).toHaveLength(1));
+    expect(releases(t)).toBe(0);
+    controller.abort();
+    expect(t.seen.upstream[0]?.signal.aborted).toBe(true);
+    await pending;
+    await tick();
+    expect(releases(t)).toBe(1);
+    const log = logged.join("\n");
+    expect(log).toContain("proxy: aborted");
+    expect(log).not.toContain(CHILD.secretAccessKey);
+    expect(log).not.toContain(MCP);
+    expect(log.toLowerCase()).not.toContain("taro@example.com");
+  });
+
+  it("配信中の切断で上流の本文も失敗しても、返すのは 1 回だけ", async () => {
+    const t = setup();
+    t.world.upstream = async (sent) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("data: 1\n\n"));
+            sent.signal.addEventListener("abort", () => c.error(new Error("aborted")));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    const controller = new AbortController();
+    const { response } = await t.send({ signal: controller.signal });
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    expect((await reader.read()).done).toBe(false);
+    controller.abort();
+    expect(t.seen.upstream[0]?.signal.aborted).toBe(true);
+    await expect(reader.read()).rejects.toThrow();
+    await tick();
+    expect(releases(t)).toBe(1);
+  });
+
   it("返却に失敗しても、応答はそのままで、処理されない例外を残さない", async () => {
     const t = setup();
     t.world.release = () => Promise.reject(new AccountLimiterError());

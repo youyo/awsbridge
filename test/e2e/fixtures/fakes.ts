@@ -447,6 +447,12 @@ export async function startFakes(trust: Trust) {
       });
       return;
     }
+    if (rpc.method === "e2e/header-hold") {
+      // 応答のヘッダーを返さない。endStreams か、相手の切断で終わる
+      streams.add(res);
+      res.on("close", () => streams.delete(res));
+      return;
+    }
     res.setHeader("content-type", "application/json");
     res.end(
       JSON.stringify({

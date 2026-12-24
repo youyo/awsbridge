@@ -1,8 +1,9 @@
 // 試験用の wrangler の設定を作り、`wrangler dev` を起動する。
 // 設定は見本（wrangler.team.jsonc）から互換フラグ・DO・migrations を読むので、見本が欠けると E2E が落ちる。
 // port はすべて自動で割り当て、保存先は一時ディレクトリにする（同時に走るほかの E2E とぶつからない）。
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { experimental_readRawConfig } from "wrangler";
 
@@ -30,14 +31,17 @@ export interface Worker {
   stop(): Promise<void>;
 }
 
-export async function startTeamWorker(o: {
+export interface TeamWorkerOptions {
   /** この Worker だけが使う一時ディレクトリ */
   dir: string;
   name: string;
   bundlePath: string;
   profiles: unknown;
   vars: Record<string, string>;
-}): Promise<Worker> {
+}
+
+/** 試験用の wrangler の設定を書く。 */
+function writeConfig(o: TeamWorkerOptions) {
   const sample = sampleConfig();
   const name = `${o.name}-${process.pid}`;
   const profilesPath = join(o.dir, "profiles.json");
@@ -62,6 +66,21 @@ export async function startTeamWorker(o: {
       })),
     }),
   );
+  return { sample, name, config };
+}
+
+/** 外へ通信しない（利用状況の送信・更新の確認・request.cf の取得を止める） */
+const OFFLINE_ENV = {
+  WRANGLER_SEND_METRICS: "false",
+  WRANGLER_SEND_ERROR_REPORTS: "false",
+  WRANGLER_HIDE_BANNER: "true",
+  CLOUDFLARE_CF_FETCH_ENABLED: "false",
+  NO_COLOR: "1",
+  FORCE_COLOR: "0",
+};
+
+export async function startTeamWorker(o: TeamWorkerOptions): Promise<Worker> {
+  const { config } = writeConfig(o);
   const varsFile = join(o.dir, "dev.vars");
   writeFileSync(
     varsFile,
@@ -94,15 +113,9 @@ export async function startTeamWorker(o: {
       detached: true,
       env: {
         ...process.env,
-        // 外へ通信しない（利用状況の送信・更新の確認・request.cf の取得を止める）
-        WRANGLER_SEND_METRICS: "false",
-        WRANGLER_SEND_ERROR_REPORTS: "false",
-        WRANGLER_HIDE_BANNER: "true",
-        CLOUDFLARE_CF_FETCH_ENABLED: "false",
+        ...OFFLINE_ENV,
         WRANGLER_REGISTRY_PATH: join(o.dir, "registry"),
         MINIFLARE_REGISTRY_PATH: join(o.dir, "registry"),
-        NO_COLOR: "1",
-        FORCE_COLOR: "0",
       },
     },
   );
@@ -115,6 +128,59 @@ export async function startTeamWorker(o: {
 
   const base = await ready(proc, () => logs);
   return { base, logs: () => logs, stop: () => stop(proc) };
+}
+
+interface MiniflareModule {
+  Miniflare: new (options: unknown) => { ready: Promise<URL>; dispose(): Promise<void> };
+  convertV4MiniflareOptions(options: unknown): unknown;
+}
+
+/**
+ * 同じ入口の束を、`wrangler dev` の前段の中継を挟まずに workerd で起動する。
+ * 前段はクライアントの切断を Worker に伝えないので、切断の試験はこちらで行う。
+ */
+export async function startDirectTeamWorker(
+  o: TeamWorkerOptions,
+): Promise<Pick<Worker, "base" | "stop">> {
+  const { sample, name, config } = writeConfig(o);
+  const outdir = join(o.dir, "bundle");
+  const built = spawnSync(
+    "pnpm",
+    ["wrangler", "deploy", "--dry-run", "--config", config, "--outdir", outdir],
+    { cwd: ROOT, encoding: "utf8", env: { ...process.env, ...OFFLINE_ENV } },
+  );
+  if (built.status !== 0) throw new Error(`wrangler dry-run failed\n${built.stderr}`);
+
+  // miniflare は wrangler が持つものを使う
+  const fromWrangler = createRequire(createRequire(import.meta.url).resolve("wrangler"));
+  const { Miniflare, convertV4MiniflareOptions } = fromWrangler("miniflare") as MiniflareModule;
+  const { bindings } = sample.durable_objects as {
+    bindings: { name: string; class_name: string }[];
+  };
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      name,
+      modules: true,
+      // Request.cf の情報を外から取りに行かせない
+      cf: false,
+      modulesRoot: outdir,
+      scriptPath: join(outdir, "team-entry.js"),
+      compatibilityDate: sample.compatibility_date,
+      compatibilityFlags: sample.compatibility_flags,
+      bindings: o.vars,
+      durableObjects: Object.fromEntries(
+        bindings.map((b) => [b.name, { className: b.class_name, useSQLite: true }]),
+      ),
+      serviceBindings: Object.fromEntries(
+        sample.oidc_tokens.map((t) => [
+          t.binding,
+          { name, entrypoint: "FakeOidc", props: { audience: t.audience } },
+        ]),
+      ),
+    }),
+  );
+  const url = await mf.ready;
+  return { base: url.origin, stop: () => mf.dispose() };
 }
 
 async function ready(proc: ChildProcess, logs: () => string): Promise<string> {
