@@ -13,18 +13,29 @@ afterAll(() => {
 });
 
 describe("未実装の teams の CLI", () => {
-  it.each(["check", "diff", "collect"])(
-    "scripts/teams/%s.ts は未実装と出して終了コード 2",
-    (name) => {
-      const r = spawnSync(join(root, "node_modules/.bin/tsx"), [`scripts/teams/${name}.ts`], {
-        cwd: root,
-        encoding: "utf8",
-      });
-      expect(r.status).toBe(2);
-      expect(r.stderr).toContain("未実装");
-      expect(r.stdout).toBe("");
-    },
-  );
+  it.each(["diff", "collect"])("scripts/teams/%s.ts は未実装と出して終了コード 2", (name) => {
+    const r = spawnSync(join(root, "node_modules/.bin/tsx"), [`scripts/teams/${name}.ts`], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("未実装");
+    expect(r.stdout).toBe("");
+  });
+});
+
+describe("scripts/teams/check.ts", () => {
+  it("設定が無ければ FAIL を出して終了コード 2", () => {
+    const dir = mkdtempSync(join(tmpdir(), "awsbridge-teams-check-"));
+    tmpDirs.push(dir);
+    const r = spawnSync(
+      join(root, "node_modules/.bin/tsx"),
+      ["scripts/teams/check.ts", "--dir", join(dir, "teams")],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(r.status).toBe(2);
+    expect(r.stdout).toMatch(/^FAIL S1: teams\.json を読めない$/m);
+  });
 });
 
 describe("scripts/teams/build.ts", () => {
