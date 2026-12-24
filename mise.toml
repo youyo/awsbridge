@@ -62,8 +62,20 @@ description = "フォーマット"
 run = "pnpm biome check --write ."
 
 [tasks.build]
-description = "ビルド確認（デプロイせずにバンドル）"
-run = "bash scripts/wrangler.sh deploy --dry-run --outdir dist"
+description = "ビルド確認（デプロイせずにバンドル）。チーム用の入口も、見本の設定と例のファイルでバンドルする"
+run = [
+  "bash scripts/wrangler.sh deploy --dry-run --outdir dist",
+  # wrangler の --alias は `:` を含むモジュール名を渡せないので、alias を例のファイルに替えた写しを .wrangler/（gitignore）に作る。--outdir は設定ファイルの場所からの相対になるので絶対パスで渡す
+  '''
+set -e
+mkdir -p .wrangler
+sed -e 's#"\./config/profiles\.json"#"../config/profiles.example.json"#' \
+  -e 's#"\./config/teams\.generated\.json"#"../config/teams.example.generated.json"#' \
+  -e 's#"src/index-team\.ts"#"../src/index-team.ts"#' \
+  wrangler.team.jsonc > .wrangler/team-build.jsonc
+AWSBRIDGE_WRANGLER_CONFIG=.wrangler/team-build.jsonc AWSBRIDGE_WRANGLER_ENV=dev bash scripts/wrangler.sh deploy --dry-run --outdir "$PWD/dist/team"
+''',
+]
 
 [tasks.dev]
 description = "ローカル起動"
@@ -123,8 +135,20 @@ run = [
 ]
 
 [tasks."teams:secret"]
-description = "Worker secret ACCESS_POLICY_READ_TOKEN を登録する（値は wrangler の入力で渡し、ファイルにも引数にも置かない）"
-run = "AWSBRIDGE_WRANGLER_CONFIG=\"${AWSBRIDGE_WRANGLER_CONFIG:-wrangler.team.jsonc}\" bash scripts/wrangler.sh secret put ACCESS_POLICY_READ_TOKEN"
+description = "チーム方式の Worker secret（ACCESS_TEAM_DOMAIN・ACCESS_POLICY_READ_TOKEN）を登録する。名前を渡すとその 1 つだけ（値は wrangler の入力で渡し、ファイルにも引数にも置かない）"
+usage = 'arg "[name]" help="登録する secret。省略すると両方を順に聞く" { choices "ACCESS_TEAM_DOMAIN" "ACCESS_POLICY_READ_TOKEN" }'
+run = '''
+set -e
+if [ -z "${usage_name:-}" ] && [ ! -t 0 ]; then
+  echo "値をパイプで渡すときは、名前（ACCESS_TEAM_DOMAIN か ACCESS_POLICY_READ_TOKEN）を 1 つ指定してください。" >&2
+  exit 2
+fi
+export AWSBRIDGE_WRANGLER_CONFIG="${AWSBRIDGE_WRANGLER_CONFIG:-wrangler.team.jsonc}"
+for name in ${usage_name:-ACCESS_TEAM_DOMAIN ACCESS_POLICY_READ_TOKEN}; do
+  echo "$name を登録します"
+  bash scripts/wrangler.sh secret put "$name"
+done
+'''
 
 [tasks."deploy:aws"]
 description = "CloudFormation で IAM OIDC プロバイダーとロールをデプロイ"
