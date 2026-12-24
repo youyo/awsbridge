@@ -88,3 +88,50 @@ export function parseStsResponse(xml: string): StsResult {
     message: (err && tag(err, "Message")) || "unparseable STS response",
   };
 }
+
+/** 応答の RequestId（ログでの突き合わせ用）。無ければ undefined。 */
+export function parseStsRequestId(xml: string): string | undefined {
+  return text(xml, "RequestId");
+}
+
+export type ParsedScopedCredentials = {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken: string;
+  expiration: Date;
+  sourceIdentity?: string;
+  /** セッショントークンの上限に対する使用率（%）。 */
+  sessionTokenUtilization?: number;
+};
+
+/**
+ * GetScopedCredentials の成功応答を読む。AssumedRoleUser は無い。
+ * 認証情報の 4 要素が欠けている・Expiration が不正・別の操作の応答なら undefined。
+ */
+export function parseScopedCredentialsResponse(xml: string): ParsedScopedCredentials | undefined {
+  const result = tag(xml, "GetScopedCredentialsResult");
+  if (result === undefined) return undefined;
+  const creds = tag(result, "Credentials");
+  if (!creds) return undefined;
+  const accessKeyId = text(creds, "AccessKeyId");
+  const secretAccessKey = text(creds, "SecretAccessKey");
+  const sessionToken = text(creds, "SessionToken");
+  const exp = text(creds, "Expiration");
+  if (!accessKeyId || !secretAccessKey || !sessionToken || !exp) return undefined;
+  const expiration = new Date(exp);
+  if (Number.isNaN(expiration.getTime())) return undefined;
+
+  const parsed: ParsedScopedCredentials = {
+    accessKeyId,
+    secretAccessKey,
+    sessionToken,
+    expiration,
+  };
+  const sourceIdentity = text(result, "SourceIdentity");
+  if (sourceIdentity !== undefined) parsed.sourceIdentity = sourceIdentity;
+  const utilization = text(result, "SessionTokenUtilization");
+  if (utilization !== undefined && Number.isFinite(Number(utilization))) {
+    parsed.sessionTokenUtilization = Number(utilization);
+  }
+  return parsed;
+}
