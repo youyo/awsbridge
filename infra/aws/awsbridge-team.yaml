@@ -407,8 +407,8 @@ Resources:
   # (IAM would then compare azp instead of aud).
   #
   # Stopping one kind does not touch the provider: if changing it failed, the stop policy would roll back with it.
-  # chain removes the provider, which also stops roles outside this stack that trust it. CloudFormation removes it
-  # after the stop policies are in place, so they do not depend on it. UNVERIFIED (U29 b): removing and restoring it.
+  # chain removes the provider, which also stops roles outside this stack that trust it. UNVERIFIED (U29 b):
+  # removing and restoring it, and that a failed removal leaves the stop policies in place (removal comes last).
   CloudflareOidcProvider:
     Type: AWS::IAM::OIDCProvider
     Condition: KeepProvider

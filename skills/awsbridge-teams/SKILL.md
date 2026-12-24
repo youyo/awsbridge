@@ -15,7 +15,7 @@ description: awsbridge のチーム方式（/t/<team>/mcp）の運用。チー�
 - デプロイ、`terraform apply`、スタックの作成と更新、secret の登録、停止と復旧は、**利用者の明示の指示があるときだけ**実行する。指示が無ければ、差分と流すコマンドを示して止まる。
 - email・アカウント ID・トークンは、公開する場所（PR の本文、ログの貼り付けなど）に書かない。トークンの値は、ファイルにも引数にも書かない。
 - 順番: 権限を**足すときは AWS が先**、Worker が後。**外すときは Worker が先**、AWS が後。
-- 停止中（`RelayStop` か `RevokeIssuedBefore` を使っている間）は、通常の手順を実行しない。停止の値を書いていないパラメーターのファイルで更新すると、停止が解ける。
+- 停止中（`RelayStop` が `none` でない間）は、通常の手順を実行しない。`RelayStop` と `RevokeIssuedBefore` の今の値を書いていないパラメーターのファイルで更新すると、停止と失効が解ける。
 
 ## 触る所
 
@@ -150,7 +150,7 @@ aws cloudformation update-stack --stack-name <スタック名> --use-previous-te
 
 - 止めたらすぐ、`config/teams/params/<別名>.json` にも同じ `RelayStop` と `RevokeIssuedBefore` を書く（止めるのが先、ファイルは後）。ファイルでの更新で停止が解けるのを防ぎ、下の検査で比べるため。
 - 止まったことを確かめる: 拒否される呼び出し、CloudTrail、`teams:collect` と `teams:check -- --snapshot`。A10 の FAIL は、頼んだ停止が実現していない。A10 の WARN（`UPDATE_ROLLBACK_COMPLETE`）は、最後の更新が失敗して巻き戻っている。次の更新が成功するまで出る。
-- 復旧: 原因を直してから `RelayStop=none`。ファイルの値も戻す。失効の時刻（`RevokeIssuedBefore`）は、残していても新しいセッションは通る想定（実物では未確認）。
+- 復旧: 原因を直してから `RelayStop=none`。ファイルも `RelayStop` だけを `none` に戻す。`RevokeIssuedBefore` は、スタックでもファイルでも残す（すぐ消すと、失効させたセッションが期限まで戻る。消すのは、止めてから 1 時間以上たった後の別の更新で）。失効の時刻（`RevokeIssuedBefore`）は、残していても新しいセッションは通る想定（実物では未確認）。
 
 ## 最後に
 

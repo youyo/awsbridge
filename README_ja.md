@@ -707,7 +707,7 @@ aws cloudformation create-stack --stack-name awsbridge-team \
 - **`RevokeIssuedBefore`**: その時刻より前に発行したセッションを、すべての種類で拒否します。
 - **停止のときは、停止のパラメーターだけを変えます**（種類の停止は `RelayStop` だけ）。ほかの更新を混ぜると、失敗したときに全拒否ごと巻き戻ります。いまのテンプレートを使う更新（コンソールの既存のテンプレートを使う更新、CLI の `update-stack --use-previous-template`）で、ほかのパラメーターは前の値を使います（CLI では、変えないパラメーターすべてに `UsePreviousValue=true` を付けます。付けないと既定値に戻ります）。
 - 止めたらすぐ、`config/teams/params/<別名>.json` にも同じ `RelayStop` と `RevokeIssuedBefore` を書きます（止めるのが先、ファイルは後）。書かないままファイルで更新すると、既定に戻って停止が解けます。`teams:check -- --snapshot` は、ファイルの値と実際の値の違いを FAIL にし、更新が巻き戻っているとき（`UPDATE_ROLLBACK_COMPLETE`）は WARN を出します。
-- 復旧は、`RelayStop=none` に戻します。`RevokeIssuedBefore` は残していても、その時刻より後のセッションは通る想定です（実物では未確認）。
+- 復旧は、スタックとファイルの両方で `RelayStop` だけを `none` に戻します。`RevokeIssuedBefore` はすぐに消さないでください（失効させたセッションが、期限まで戻ります）。残していても、その時刻より後のセッションは通る想定です（実物では未確認）。
 
 ## 鍵の差し替え
 

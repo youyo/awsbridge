@@ -707,7 +707,7 @@ These are the means when you suspect something. **None of them has been verified
 - **`RevokeIssuedBefore`**: refuses sessions issued before that time, for every kind.
 - **While stopping, change only the stop parameters** (for a stop by kind, `RelayStop` only). If you mix in other updates and they fail, the deny-all is rolled back with them. Update with the current template (an update in the console that uses the existing template, or `update-stack --use-previous-template` in the CLI) and keep the other parameters at their previous values (in the CLI, give `UsePreviousValue=true` for every parameter you do not change; otherwise they go back to the default).
 - Right after stopping, write the same `RelayStop` and `RevokeIssuedBefore` in `config/teams/params/<alias>.json` too (stop first, then the file). If you update from the file without them, they go back to their defaults and the stop is lifted. `teams:check -- --snapshot` reports FAIL when the file and the actual values differ, and WARN when the last update was rolled back (`UPDATE_ROLLBACK_COMPLETE`).
-- To recover, set `RelayStop=none`. Even if `RevokeIssuedBefore` stays set, sessions issued after that time are expected to work (not verified against the real services).
+- To recover, set only `RelayStop` back to `none`, in both the stack and the file. Do not clear `RevokeIssuedBefore` right away: the revoked sessions would work again until they expire. Even if it stays set, sessions issued after that time are expected to work (not verified against the real services).
 
 ## Key rotation
 
