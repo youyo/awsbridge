@@ -1,0 +1,103 @@
+{
+  "teams": {
+    "team-a": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-a",
+        "aud": "e2e-aud-team-a",
+        "policyId": "policy-team-a"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly", "e2e-logs", "e2e-restart"],
+        "second": ["readonly"]
+      }
+    },
+    "team-b": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-b",
+        "aud": "e2e-aud-team-b",
+        "policyId": "policy-team-b"
+      },
+      "default": "second_readonly",
+      "grants": {
+        "second": ["readonly"]
+      }
+    },
+    "team-c": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-c",
+        "aud": "e2e-aud-team-c",
+        "policyId": "policy-team-c"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly"]
+      }
+    },
+    "team-l": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-l",
+        "aud": "e2e-aud-team-l",
+        "policyId": "policy-team-l"
+      },
+      "default": "narrow_readonly",
+      "grants": {
+        "narrow": ["readonly"]
+      }
+    },
+    "team-f": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-f",
+        "aud": "e2e-aud-team-f",
+        "policyId": "policy-team-f"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly"],
+        "f-token": ["readonly"],
+        "f-relay": ["readonly"]
+      }
+    },
+    "team-x": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-x",
+        "aud": "e2e-aud-team-x",
+        "policyId": "policy-team-x"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly"]
+      }
+    },
+    "team-m": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-m",
+        "aud": "e2e-aud-team-m",
+        "policyId": "policy-team-m"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly"]
+      }
+    },
+    "team-u": {
+      "access": {
+        "accountId": "0123456789abcdef0123456789abcdef",
+        "appId": "app-team-u",
+        "aud": "e2e-aud-team-u",
+        "policyId": "policy-team-u"
+      },
+      "default": "main_readonly",
+      "grants": {
+        "main": ["readonly"]
+      }
+    }
+  }
+}

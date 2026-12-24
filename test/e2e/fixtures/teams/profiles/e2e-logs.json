@@ -1,0 +1,20 @@
+{
+  "name": "e2e-logs",
+  "role": "poweruser",
+  "description": "試験用: ログの検索",
+  "durationSeconds": 300,
+  "flags": {
+    "execute": false,
+    "delete": false,
+    "cost": true,
+    "externalShare": false,
+    "persistence": false
+  },
+  "accountValues": {},
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      { "Effect": "Allow", "Action": ["logs:StartQuery", "logs:GetQueryResults"], "Resource": "*" }
+    ]
+  }
+}

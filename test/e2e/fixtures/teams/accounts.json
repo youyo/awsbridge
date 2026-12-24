@@ -1,0 +1,27 @@
+{
+  "main": {
+    "accountId": "111122223333",
+    "accountRole": "member",
+    "enablePowerUser": true,
+    "targetRegion": "eu-west-1",
+    "limits": { "ratePerSecond": 9, "burst": 9 },
+    "values": { "SERVICE_ARNS": ["arn:aws:ecs:eu-west-1:111122223333:service/example/web"] }
+  },
+  "second": { "accountId": "222233334444", "accountRole": "member", "enablePowerUser": false },
+  "narrow": {
+    "accountId": "333344445555",
+    "accountRole": "member",
+    "enablePowerUser": false,
+    "limits": {
+      "ratePerSecond": 9,
+      "burst": 9,
+      "concurrency": 1,
+      "perTeamConcurrency": 1,
+      "perUserConcurrency": 1,
+      "queueMax": 1,
+      "queueWaitMs": 300
+    }
+  },
+  "f-token": { "accountId": "444455556666", "accountRole": "member", "enablePowerUser": false },
+  "f-relay": { "accountId": "555566667777", "accountRole": "member", "enablePowerUser": false }
+}

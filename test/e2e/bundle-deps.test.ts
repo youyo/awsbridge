@@ -8,11 +8,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { experimental_readRawConfig } from "wrangler";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
   dependencies?: Record<string, string>;
 };
+
+// ビルドの確認で外へ通信しない（利用状況の送信と更新の確認を止める）
+const offline = { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_HIDE_BANNER: "true" };
 
 type Bundle = {
   packages: string[]; // バンドルに入った外部パッケージ（名前の昇順・重複なし）
@@ -36,7 +40,7 @@ const work = (base: string, prefix: string) => {
 };
 
 // 一時的な wrangler の設定（下流と同じく alias をプロファイル一覧の JSON に向ける）で、入口 main をビルドする
-function bundle(main: string): Bundle {
+function bundle(main: string, alias: Record<string, string> = {}): Bundle {
   const d = work(tmpdir(), "awsbridge-bundle-deps-");
   const config = join(d, "wrangler.jsonc");
   const meta = join(d, "meta.json");
@@ -47,7 +51,7 @@ function bundle(main: string): Bundle {
       main,
       compatibility_date: "2026-07-21",
       compatibility_flags: ["nodejs_compat"],
-      alias: { "awsbridge:profiles": join(root, "config/profiles.example.json") },
+      alias: { "awsbridge:profiles": join(root, "config/profiles.example.json"), ...alias },
     }),
   );
   const r = spawnSync(
@@ -63,7 +67,7 @@ function bundle(main: string): Bundle {
       "--metafile",
       meta,
     ],
-    { cwd: root, encoding: "utf8" },
+    { cwd: root, encoding: "utf8", env: offline },
   );
   expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
   const m = JSON.parse(readFileSync(meta, "utf8")) as {
@@ -147,5 +151,63 @@ describe("MCP の Worker のバンドルの依存（wrangler deploy --dry-run �
 
   it("バンドルに入れずに実行時に import するのは、Workers の組み込み（node:・cloudflare:）だけ", () => {
     for (const e of worker.externals) expect(e, e).toMatch(/^(node|cloudflare):/);
+  });
+});
+
+// チーム方式の入口は別の設定（wrangler.team.jsonc）で配るので、同じ検査を別に行う
+describe("チーム用の入口のバンドル（wrangler deploy --dry-run）", () => {
+  const teamsExample = join(root, "config/teams.example.generated.json");
+  let team: Bundle;
+
+  beforeAll(() => {
+    team = bundle(join(root, "src/index-team.ts"), { "awsbridge:teams": teamsExample });
+  });
+
+  it("外部パッケージは dependencies（aws4fetch・jose）だけで、ほかの入力は src/ と 2 つの設定の例だけ", () => {
+    expect(team.packages).toEqual(["aws4fetch", "jose"]);
+    expect(team.local).toContain(join(root, "src/index-team.ts"));
+    expect(team.local).toContain(teamsExample);
+    const data = [teamsExample, join(root, "config/profiles.example.json")];
+    for (const p of team.local)
+      expect(p.startsWith(`${join(root, "src")}/`) || data.includes(p), p).toBe(true);
+  });
+
+  it("バンドルに入れずに実行時に import するのは cloudflare:workers だけ", () => {
+    expect([...new Set(team.externals)]).toEqual(["cloudflare:workers"]);
+  });
+
+  // 見本の設定は、alias を例のファイルに替えれば、どの環境でも DO・migrations・oidc_tokens ごと通る
+  it.each(["dev", "prod"])("見本の wrangler.team.jsonc は --env %s の dry-run が通る", (env) => {
+    const d = work(tmpdir(), "awsbridge-team-sample-");
+    const config = join(d, "wrangler.json");
+    const { rawConfig } = experimental_readRawConfig({ config: join(root, "wrangler.team.jsonc") });
+    const { $schema: _, ...sample } = rawConfig as Record<string, unknown>;
+    writeFileSync(
+      config,
+      JSON.stringify({
+        ...sample,
+        main: join(root, "src/index-team.ts"),
+        alias: {
+          "awsbridge:profiles": join(root, "config/profiles.example.json"),
+          "awsbridge:teams": teamsExample,
+        },
+      }),
+    );
+    const r = spawnSync(
+      "pnpm",
+      ["wrangler", "deploy", "--dry-run", "--config", config, "--env", env, "--outdir", d],
+      { cwd: root, encoding: "utf8", env: offline },
+    );
+    const output = `${r.stdout}${r.stderr}`;
+    expect(r.status, output).toBe(0);
+    for (const binding of [
+      "TEAM_MEMBERSHIP",
+      "ACCOUNT_LIMIT",
+      "RELAY_TOKEN_READONLY",
+      "RELAY_TOKEN_POWERUSER",
+    ])
+      expect(output).toContain(binding);
+    // 名前つきの環境に書き忘れたバインディングが無い
+    expect(output).not.toContain("exists at the top level");
   });
 });

@@ -1,0 +1,20 @@
+{
+  "name": "e2e-restart",
+  "role": "poweruser",
+  "description": "試験用: サービスの再起動",
+  "durationSeconds": 600,
+  "flags": {
+    "execute": true,
+    "delete": false,
+    "cost": false,
+    "externalShare": false,
+    "persistence": false
+  },
+  "accountValues": { "SERVICE_ARNS": "fail" },
+  "policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      { "Effect": "Allow", "Action": ["ecs:UpdateService"], "Resource": ["${SERVICE_ARNS}"] }
+    ]
+  }
+}

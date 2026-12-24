@@ -1,0 +1,12 @@
+{
+  "cloudflareAccountId": "0123456789abcdef0123456789abcdef",
+  "workerId": "e2e-worker-id",
+  "audiences": { "readonly": "awsbridge-relay-readonly", "poweruser": "awsbridge-relay-poweruser" },
+  "path": "awsbridge",
+  "roleNames": {
+    "relay": "awsbridge-relay",
+    "readonly": "awsbridge-team-readonly",
+    "poweruser": "awsbridge-team-poweruser"
+  },
+  "allowedSourceIdentityPatterns": ["*@example.com"]
+}
