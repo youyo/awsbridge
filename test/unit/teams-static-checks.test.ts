@@ -123,10 +123,19 @@ const reasons = (input: StaticInput, id: string) =>
     .filter((f) => f.id === id)
     .map(formatFinding);
 
+/** WARN のうち、「パラメーターのファイルが無いので見ていない」（S6・S7）を除いたもの。 */
+const warnings = (input: StaticInput) =>
+  of(input, "WARN").filter(
+    (f) => !(["S6", "S7"].includes(f.id) && f.reason.startsWith("パラメーターのファイルが無い")),
+  );
+
 describe("例の設定", () => {
-  it("FAIL も WARN も無く、読めない入力も無い", () => {
+  it("FAIL も無く、WARN は見ていない項目だけで、読めない入力も無い", () => {
     const result = run(BASE);
-    expect(result.findings.filter((f) => f.level !== "INFO")).toEqual([]);
+    expect(result.findings.filter((f) => f.level !== "INFO").map((f) => [f.level, f.id])).toEqual([
+      ["WARN", "S6"],
+      ["WARN", "S7"],
+    ]);
     expect(result.unreadable).toBe(false);
   });
 
@@ -136,11 +145,13 @@ describe("例の設定", () => {
     expect(result.unreadable).toBe(false);
   });
 
-  it("パラメーターのファイルが無いときは、見ていない項目を INFO で言う", () => {
-    const info = of(BASE, "INFO")
+  it("パラメーターのファイルが無いときは、S6・S7 を見ていないと WARN で言う", () => {
+    const warn = of(BASE, "WARN")
       .map((f) => f.id)
       .sort();
-    expect(info).toEqual(expect.arrayContaining(["S6", "S7", "S10"]));
+    expect(warn).toEqual(["S6", "S7"]);
+    expect(of(BASE, "INFO").map((f) => f.id)).toContain("S10");
+    expect(of(WITH_PARAMS, "WARN")).toEqual([]);
   });
 });
 
@@ -205,7 +216,7 @@ describe("S3: 展開後の Policy", () => {
         p.policy.Statement[0].Action.push(`ecs:${"A".repeat(120)}`);
       }),
     });
-    expect(of(long, "WARN").map((f) => f.id)).toEqual(["S3"]);
+    expect(warnings(long).map((f) => f.id)).toEqual(["S3"]);
     expect(failedIds(long)).toEqual([]);
   });
 });
@@ -509,9 +520,9 @@ describe("S10: ポリシーの文字数", () => {
   it("上限の 90% を超えると WARN", () => {
     const warned = [60, 65, 68, 70, 72]
       .map(manyTeams)
-      .find((input) => failedIds(input).length === 0 && of(input, "WARN").length > 0);
+      .find((input) => failedIds(input).length === 0 && warnings(input).length > 0);
     expect(warned).toBeDefined();
-    expect(of(warned as StaticInput, "WARN").map((f) => f.id)).toEqual(["S10"]);
+    expect(warnings(warned as StaticInput).map((f) => f.id)).toEqual(["S10"]);
   });
 });
 
@@ -529,12 +540,12 @@ describe("S11: 広い読み取り", () => {
     ["s3:ListBucket", "arn:aws:s3:::*"],
     ["kms:DescribeKey", "arn:aws:kms:*:111122223333:key/*"],
   ])("%s の Resource が %s なら WARN", (action, resource) => {
-    expect(of(broad(action, resource), "WARN").map((f) => f.id)).toEqual(["S11"]);
+    expect(warnings(broad(action, resource)).map((f) => f.id)).toEqual(["S11"]);
     expect(failedIds(broad(action, resource))).toEqual([]);
   });
 
   it("バケットを限っていれば出ない", () => {
-    expect(of(broad("s3:GetObject", "arn:aws:s3:::example-data/*"), "WARN")).toEqual([]);
+    expect(warnings(broad("s3:GetObject", "arn:aws:s3:::example-data/*"))).toEqual([]);
   });
 });
 

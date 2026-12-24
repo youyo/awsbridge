@@ -4,14 +4,13 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkAccess } from "../../scripts/teams/lib/access-checks";
-import { checkAws } from "../../scripts/teams/lib/aws-checks";
-import { checkWorker } from "../../scripts/teams/lib/worker-checks";
+import { cleanup, snapshot, writeSnapshot } from "./teams-snapshot-fixture";
 
 const root = new URL("../../", import.meta.url).pathname;
 
 const tmpDirs: string[] = [];
 afterAll(() => {
+  cleanup();
   for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
 });
 
@@ -60,7 +59,8 @@ describe("scripts/teams/check.ts", () => {
   it("例の設定が通り、0 で終わって値を出さない", () => {
     const r = run(workdir().args);
     expect(r.status, r.stdout + r.stderr).toBe(0);
-    for (const line of r.stdout.trim().split("\n")) expect(line).toMatch(/^INFO S\d+: /);
+    for (const line of r.stdout.trim().split("\n"))
+      expect(line).toMatch(/^(INFO S\d+|WARN S[67]): /);
     expect(r.stderr).toContain("FAIL 0");
     expect(r.stdout + r.stderr).not.toMatch(SECRETS);
   });
@@ -164,12 +164,22 @@ describe("scripts/teams/check.ts", () => {
     expect(r.stdout).toMatch(/^FAIL S7/m);
   });
 
-  it("--snapshot を渡すと A・C・W も見る。未実装なので FAIL", () => {
+  it("--snapshot を渡すと A・C・W も見る。期待どおりの実状態なら 0", () => {
+    const { args } = workdir();
+    const r = run([...args, "--snapshot", writeSnapshot(snapshot())]);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^INFO A11 account=prod-app: /m);
+    expect(r.stdout).toMatch(/^WARN C6 team=team-a: /m);
+    expect(r.stdout + r.stderr).not.toMatch(SECRETS);
+  });
+
+  it("--snapshot に無い項目は FAIL にして 1 で終わる", () => {
     const { dir, args } = workdir();
     const r = run([...args, "--snapshot", dir]);
     expect(r.status).toBe(1);
     for (const id of ["A1", "A11", "C1", "C6", "W1", "W3"])
-      expect(r.stdout).toMatch(new RegExp(`^FAIL ${id}: 未実装`, "m"));
+      expect(r.stdout).toMatch(new RegExp(`^FAIL ${id}[ :]`, "m"));
+    expect(r.stdout + r.stderr).not.toMatch(SECRETS);
   });
 
   it("--snapshot のディレクトリが無ければ 2", () => {
@@ -181,24 +191,5 @@ describe("scripts/teams/check.ts", () => {
     const r = run([arg]);
     expect(r.status).toBe(2);
     expect(r.stdout).toBe("");
-  });
-});
-
-describe("実状態の検査の空の関数", () => {
-  const input = { snapshotDir: "x", sources: undefined };
-
-  it.each([
-    ["AWS", checkAws, 11, "A"],
-    ["Access", checkAccess, 6, "C"],
-    ["Worker", checkWorker, 3, "W"],
-  ] as const)("%s は全部の項目を FAIL（未実装）にする", (_, check, count, prefix) => {
-    const findings = check(input);
-    expect(findings.map((f) => f.id)).toEqual(
-      Array.from({ length: count }, (_, i) => `${prefix}${i + 1}`),
-    );
-    for (const f of findings) {
-      expect(f.level).toBe("FAIL");
-      expect(f.reason).toContain("未実装");
-    }
   });
 });

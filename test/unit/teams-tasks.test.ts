@@ -12,14 +12,14 @@ afterAll(() => {
   for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
 });
 
-describe("未実装の teams の CLI", () => {
-  it.each(["diff", "collect"])("scripts/teams/%s.ts は未実装と出して終了コード 2", (name) => {
+describe("引数の無い teams の CLI", () => {
+  it.each(["diff", "collect"])("scripts/teams/%s.ts は使い方を出して終了コード 2", (name) => {
     const r = spawnSync(join(root, "node_modules/.bin/tsx"), [`scripts/teams/${name}.ts`], {
       cwd: root,
       encoding: "utf8",
     });
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("未実装");
+    expect(r.stderr).toContain("使い方");
     expect(r.stdout).toBe("");
   });
 });

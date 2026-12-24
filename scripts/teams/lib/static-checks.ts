@@ -71,14 +71,6 @@ export interface SnapshotCheckInput {
   params?: Record<string, string | undefined>;
 }
 
-/** まだ中身の無い検査。確かめていないので、合格と数えない。 */
-export const notImplemented = (prefix: string, count: number): Finding[] =>
-  Array.from({ length: count }, (_, i) => ({
-    level: "FAIL",
-    id: `${prefix}${i + 1}`,
-    reason: "未実装のため確かめていない",
-  }));
-
 export interface StaticResult {
   findings: Finding[];
   /** 入力が無い・読めない・検査が途中で失敗した（終了コード 2）。 */
@@ -869,8 +861,8 @@ export function runStaticChecks(input: StaticInput): StaticResult {
   /** テンプレートが受け付けた、既定値を含むパラメーター。 */
   const effective = new Map<string, Record<string, string>>();
   if (input.params === undefined) {
-    add("INFO", "S6", "パラメーターのファイルが無いので、PassRole の ARN の突き合わせは見ていない");
-    add("INFO", "S7", "パラメーターのファイルが無いので、許可チームの突き合わせは見ていない");
+    add("WARN", "S6", "パラメーターのファイルが無いので、PassRole の ARN の突き合わせは見ていない");
+    add("WARN", "S7", "パラメーターのファイルが無いので、許可チームの突き合わせは見ていない");
   } else {
     const params = input.params;
     run("S7", () => {
