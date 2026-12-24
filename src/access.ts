@@ -88,34 +88,58 @@ function pickIdentity(claims: JWTPayload, identityClaim: string): string | undef
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
-export async function verifyAccessJwt(
+/** 署名・alg・iss・exp・nbf を検証する。audience を渡したときだけ aud も照合する。 */
+async function verifyToken(
   token: string,
-  cfg: AccessVerifyConfig,
-  opts: AccessVerifyOptions = {},
-): Promise<AccessIdentity> {
+  cfg: { teamDomain: string; audience?: string },
+  opts: AccessVerifyOptions,
+): Promise<JWTPayload> {
   if (!token) throw new AccessJwtError("missing", "トークンが空です");
   const teamDomain = trimSlash(cfg.teamDomain);
   const getKey = opts.getKey ?? remoteJwks(teamDomain);
   const nowSec = opts.now ?? Math.floor(Date.now() / 1000);
 
-  let payload: JWTPayload;
   try {
     // alg を RS256 に固定し、none / HS256 などへのすり替えを防ぐ。
     // aud は jose が「文字列 or 配列に含まれる」で判定する。
-    ({ payload } = await jwtVerify(token, getKey, {
+    const { payload } = await jwtVerify(token, getKey, {
       issuer: teamDomain,
-      audience: cfg.audience,
+      ...(cfg.audience === undefined ? {} : { audience: cfg.audience }),
       algorithms: ["RS256"],
       requiredClaims: ["exp"],
       clockTolerance: CLOCK_TOLERANCE_SECONDS,
       currentDate: new Date(nowSec * 1000),
-    }));
+    });
+    return payload;
   } catch (e) {
     if (e instanceof errors.JWTExpired)
       throw new AccessJwtError("expired", "トークンの期限が切れています");
     // 検証失敗・JWKS 取得失敗はすべて fail closed
     throw new AccessJwtError("invalid", e instanceof Error ? e.message : "検証に失敗しました");
   }
+}
+
+/**
+ * aud 以外（署名・alg・iss・exp・nbf）を検証して claim を返す。
+ * aud は見ないので、呼ぶ側が必ず自分で照合する。
+ */
+export async function verifyAccessClaims(
+  token: string,
+  cfg: { teamDomain: string },
+  opts: AccessVerifyOptions = {},
+): Promise<JWTPayload> {
+  // 空の issuer は jose が検査を省くので、ここで拒否する
+  if (!trimSlash(cfg.teamDomain)) throw new AccessJwtError("invalid", "teamDomain が空です");
+  return verifyToken(token, { teamDomain: cfg.teamDomain }, opts);
+}
+
+export async function verifyAccessJwt(
+  token: string,
+  cfg: AccessVerifyConfig,
+  opts: AccessVerifyOptions = {},
+): Promise<AccessIdentity> {
+  const nowSec = opts.now ?? Math.floor(Date.now() / 1000);
+  const payload = await verifyToken(token, cfg, { ...opts, now: nowSec });
 
   if (cfg.maxTokenAgeSeconds !== undefined) {
     if (typeof payload.iat !== "number" || nowSec - payload.iat > cfg.maxTokenAgeSeconds) {
