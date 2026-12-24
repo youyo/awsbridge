@@ -48,6 +48,8 @@ export interface HandlerDeps {
   /** Access JWT の署名鍵解決。既定はチームドメインの JWKS。 */
   getKey?: JWTVerifyGetKey;
   cache: CredentialCache;
+  /** テスト用に上限を小さくできる。 */
+  maxPostBytes?: number;
   /**
    * プロファイル一覧（aws_profile で選べるアカウント）。必須。実行時に parseProfilesConfig で検証する。
    * 本番は src/index.ts が wrangler の alias で差し替えた JSON モジュール（awsbridge:profiles）を渡す。
@@ -116,6 +118,37 @@ function isAllowedOrigin(origin: string, allowed: string | undefined): boolean {
     .includes(origin);
 }
 
+const MAX_POST_BYTES = 32 * 1024 * 1024;
+
+// Content-Length は早期拒否だけに使い、デコード前の実バイト数も必ず検査する。
+async function readPostBody(request: Request, limit: number): Promise<string | Response> {
+  const tooLarge = () => errorBody("payload_too_large", 413);
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > limit) {
+    void request.body?.cancel().catch(() => {});
+    return tooLarge();
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > limit) {
+        void reader.cancel().catch(() => {});
+        return tooLarge();
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function handleMcp(request: Request, env: Env, deps: HandlerDeps): Promise<Response> {
   // CSRF 対策。Access はブラウザの Cookie からも Cf-Access-Jwt-Assertion を差し込むため、
   // 認証だけでは防げない。Origin が付いている（ブラウザ由来）なら許可リストに無い限り拒否する。
@@ -177,7 +210,16 @@ async function handleMcp(request: Request, env: Env, deps: HandlerDeps): Promise
   let bodyText: string | undefined;
   let rpc: unknown;
   if (request.method.toUpperCase() === "POST") {
-    bodyText = await request.text();
+    try {
+      const body = await readPostBody(
+        request,
+        Math.min(deps.maxPostBytes ?? MAX_POST_BYTES, MAX_POST_BYTES),
+      );
+      if (typeof body !== "string") return body;
+      bodyText = body;
+    } catch {
+      return errorBody("body_read_failed", 400);
+    }
     try {
       rpc = JSON.parse(bodyText);
     } catch {

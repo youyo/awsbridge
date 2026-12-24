@@ -106,6 +106,7 @@ export async function verifyAccessJwt(
       issuer: teamDomain,
       audience: cfg.audience,
       algorithms: ["RS256"],
+      requiredClaims: ["exp"],
       clockTolerance: CLOCK_TOLERANCE_SECONDS,
       currentDate: new Date(nowSec * 1000),
     }));
