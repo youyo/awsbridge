@@ -199,8 +199,10 @@ describe("proxyToAwsMcp", () => {
     const client = new AwsClient({ ...credentials, service: "aws-mcp", region: "us-east-1" });
     const signed = await client.sign(upstreamUrl, {
       method: "POST",
-      headers: { ...inHeaders, "x-amz-date": amzDate },
+      headers: inHeaders,
       body: c.body,
+      // aws4fetch はヘッダーの x-amz-date を見ない。ここで渡さないと、秒の変わり目をまたいだときに値がずれる
+      aws: { datetime: amzDate },
     });
     expect(signed.headers.get("authorization")).toBe(c.headers.get("authorization"));
   });
