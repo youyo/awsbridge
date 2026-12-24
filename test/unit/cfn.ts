@@ -78,6 +78,8 @@ export class TemplateInputError extends Error {}
 export type Rendered = {
   resources: Record<string, { Type: string; Properties: Json }>;
   outputs: Record<string, Json>;
+  /** リソースごとの、直接の依存先（選ばれた条件の枝の参照と DependsOn）。 */
+  dependencies: Record<string, string[]>;
 };
 
 /**
@@ -167,6 +169,23 @@ export function renderTemplate(
   };
   for (const [id, arn] of Object.entries(arns)) refs[`${id}.Arn`] = arn;
 
+  /** 参照しているリソースを集める。Fn::If は選ばれる枝だけを見る。 */
+  const references = (node: Json): string[] => {
+    if (Array.isArray(node)) return node.flatMap(references);
+    if (node === null || typeof node !== "object") return [];
+    return Object.entries<Json>(node).flatMap(([key, arg]) => {
+      if (key === "Ref") return [arg];
+      if (key === "Fn::GetAtt") return [Array.isArray(arg) ? arg[0] : arg.split(".")[0]];
+      if (key === "Fn::If") return references(values[arg[0]] === "true" ? arg[1] : arg[2]);
+      if (key === "Fn::Sub") {
+        const [text, vars] = Array.isArray(arg) ? arg : [arg, {}];
+        const names = [...(text as string).matchAll(/\$\{([^}.]+)[^}]*\}/g)].map((m) => m[1] ?? "");
+        return [...names.filter((n) => !(n in vars)), ...references(vars)];
+      }
+      return references(arg);
+    });
+  };
+
   const parsePolicies = (node: Json): Json => {
     if (Array.isArray(node)) return node.map(parsePolicies);
     if (node === null || typeof node !== "object") return node;
@@ -182,6 +201,14 @@ export function renderTemplate(
       present.map(([id, r]) => [
         id,
         { Type: r.Type, Properties: parsePolicies(evaluate(lower(r.Properties), refs)) },
+      ]),
+    ),
+    dependencies: Object.fromEntries(
+      present.map(([id, r]) => [
+        id,
+        [...new Set([...references(r.Properties), ...[r.DependsOn ?? []].flat()])].filter(
+          (n) => tpl.Resources[n],
+        ),
       ]),
     ),
     outputs: Object.fromEntries(
@@ -209,6 +236,14 @@ const wildcard = (pattern: string, value: string, flags = "") =>
     flags,
   ).test(value);
 
+/** IAM の日時（UTC、秒まで）。Date.parse は 2 月 31 日などを別の日に補正するので、書き戻して確かめる。 */
+function instant(value: string): number {
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms) || new Date(ms).toISOString().replace(".000Z", "Z") !== value)
+    throw new Error(`実在しない日時: ${value}`);
+  return ms;
+}
+
 function conditionHolds(operator: string, key: string, wanted: string[], req: IamRequest): boolean {
   const found = Object.entries(req.context).find(([k]) => k.toLowerCase() === key.toLowerCase());
   const actual = found ? list(found[1]) : undefined;
@@ -222,7 +257,7 @@ function conditionHolds(operator: string, key: string, wanted: string[], req: Ia
   if (operator === "StringEquals") return actual.some((v) => wanted.includes(v));
   if (operator === "StringLike") return actual.some((v) => wanted.some((w) => wildcard(w, v)));
   if (operator === "DateLessThan")
-    return actual.some((v) => wanted.some((w) => Date.parse(v) < Date.parse(w)));
+    return actual.some((v) => wanted.some((w) => instant(v) < instant(w)));
   throw new Error(`未対応の演算子: ${operator}`);
 }
 

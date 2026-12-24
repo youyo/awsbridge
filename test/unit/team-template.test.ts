@@ -490,7 +490,8 @@ describe("どの条件の組み合わせでも成り立つこと", () => {
       const statements: Json[] = first?.[1].Statement;
       const allow = bySid(statements, "AssumeSameAccountTeamRoles");
       const outside = bySid(statements, "DenyAssumeOutsideApproved");
-      const kindDenies = statements.filter((s) => s !== allow && s !== outside);
+      const others = bySid(statements, "DenyOtherThanAssume");
+      const kindDenies = statements.filter((s) => ![allow, outside, others].includes(s));
       const expected = kindsOf(c).map((k) => ROLE_ARN[k]);
       expect(asList(allow.Resource), label).toEqual(expected);
       expect(asList(outside.NotResource), label).toEqual(expected);
@@ -503,6 +504,12 @@ describe("どの条件の組み合わせでも成り立つこと", () => {
           Condition: { StringNotEquals: { [AUD_KEY]: AUD[k] } },
         })),
       );
+      expect(others, label).toEqual({
+        Sid: "DenyOtherThanAssume",
+        Effect: "Deny",
+        NotAction: ASSUME_ACTIONS,
+        Resource: "*",
+      });
       expect(allow.Effect).toBe("Allow");
       expect(outside.Effect).toBe("Deny");
       for (const s of [allow, outside]) {
@@ -718,6 +725,13 @@ describe("どの条件の組み合わせでも成り立つこと", () => {
                     Resource: "*",
                     Condition: { DateLessThan: { "aws:TokenIssueTime": CUTOFF } },
                   },
+                  {
+                    Sid: "DenyTokensWithoutIssueTime",
+                    Effect: "Deny",
+                    Action: "*",
+                    Resource: "*",
+                    Condition: { Null: { "aws:TokenIssueTime": "true" } },
+                  },
                 ],
               }
             : undefined,
@@ -813,6 +827,52 @@ describe("引き受けの評価", () => {
         ).toBe(true);
   });
 
+  // 同じアカウントのリソースポリシーがロールを直接許可すると、ロール側の Allow は要らない。
+  // 止められるのは明示の Deny だけなので、Allow の有無は見ずに Deny だけで判定する
+  const allowedByResourcePolicy = (statements: Json[], req: IamRequest) =>
+    isAllowed([...statements, { Effect: "Allow", Action: "*", Resource: "*" }], req);
+  const BUCKET_OBJECT = "arn:aws:s3:::bucket/key";
+
+  it("中継ロールは、リソースポリシーが許可しても、引き受けのほかは何もできない", () => {
+    const statements = statementsOf(render(POWER), "RelayRole");
+    for (const context of [{ [AUD_KEY]: AUD.readonly }, { "aws:CalledViaAWSMCP": MCP }])
+      for (const action of [
+        "s3:GetObject",
+        "kms:Decrypt",
+        "secretsmanager:GetSecretValue",
+        "sts:GetScopedCredentials",
+        "sts:AssumeRoleWithWebIdentity",
+      ])
+        expect(
+          allowedByResourcePolicy(statements, { action, resource: BUCKET_OBJECT, context }),
+          action,
+        ).toBe(false);
+    for (const action of ASSUME_ACTIONS)
+      expect(
+        allowedByResourcePolicy(statements, {
+          action,
+          resource: ROLE_ARN.readonly,
+          context: { [AUD_KEY]: AUD.readonly },
+        }),
+        action,
+      ).toBe(true);
+  });
+
+  it("チーム用ロールは、リソースポリシーが許可しても、MCP の外では使えない", () => {
+    const r = render(POWER);
+    for (const k of KINDS) {
+      const use = (context: Record<string, string>) =>
+        allowedByResourcePolicy(statementsOf(r, ROLE_ID[k]), {
+          action: "s3:GetObject",
+          resource: BUCKET_OBJECT,
+          context,
+        });
+      expect(use({}), k).toBe(false);
+      expect(use({ "aws:CalledViaAWSMCP": "other-mcp.amazonaws.com" }), k).toBe(false);
+      expect(use({ "aws:CalledViaAWSMCP": MCP }), k).toBe(true);
+    }
+  });
+
   it("片方の種類だけを止めても、もう一方は 1 段目・2 段目・利用のどれも変わらない", () => {
     for (const stop of KINDS) {
       const other = stop === "readonly" ? "poweruser" : "readonly";
@@ -849,15 +909,52 @@ describe("引き受けの評価", () => {
     }
   });
 
+  it("chain の停止の Deny は、プロバイダーの削除を待たずに入る", () => {
+    const { dependencies } = render({ ...POWER, RelayStop: "chain" });
+    const closure = (id: string): string[] => [
+      id,
+      ...(dependencies[id] ?? []).flatMap((d) => closure(d)),
+    ];
+    const provider = "CloudflareOidcProvider";
+    for (const id of ["RelayStopPolicy", "ReadOnlyTeamStopPolicy", "PowerUserTeamStopPolicy"]) {
+      expect(dependencies[id], id).toHaveLength(1);
+      expect(closure(id), id).toContain("RelayRole");
+      expect(closure(id), id).not.toContain(provider);
+    }
+    // 見方が空振りしていないこと: ふつうは中継ロールがプロバイダーの後に作られる
+    expect(render(POWER).dependencies.RelayRole).toEqual([provider]);
+  });
+
+  it("既存のスタックの 4 つの値は、それぞれ両方のロールの自己保護に入る", () => {
+    const cases = {
+      EmailStackName: ["changed", `arn:aws:cloudformation:*:${ACCOUNT}:stack/changed/*`],
+      EmailReadOnlyRoleName: ["changed", `${IAM}:role/changed`],
+      EmailDebugRoleName: ["changed", `${IAM}:role/changed`],
+      EmailIssuerHost: ["changed.example.com", `${IAM}:oidc-provider/changed.example.com`],
+    };
+    for (const [name, [value, arn]] of Object.entries(cases) as [string, [string, string]][])
+      for (const k of KINDS) {
+        const protectedBy = (extra: Record<string, string>) =>
+          statementsOf(render({ ...POWER, ...EMAIL, ...extra }), ROLE_ID[k])
+            .filter((s) => /^DenyAwsbridge(Iam|Stack)Write$/.test(s.Sid))
+            .flatMap((s) => asList(s.Resource));
+        expect(protectedBy({}), name).not.toContain(arn);
+        expect(protectedBy({ [name]: value }), name).toContain(arn);
+      }
+  });
+
   it("失効は、締め切りより前に発行したセッションだけを止める", () => {
     const r = render({ ...POWER, RevokeIssuedBefore: CUTOFF });
     for (const id of ["RelayRole", "ReadOnlyTeamRole", "PowerUserTeamRole"]) {
-      const at = (time: string) =>
+      const action = id === "RelayRole" ? "sts:AssumeRole" : "sts:GetScopedCredentials";
+      const resource = id === "RelayRole" ? ROLE_ARN.readonly : "*";
+      const at = (time?: string) =>
         isDenied(statementsOf(r, id), {
-          action: "sts:GetScopedCredentials",
-          resource: "*",
-          context: { "aws:TokenIssueTime": time },
+          action,
+          resource,
+          context: { [AUD_KEY]: AUD.readonly, ...(time ? { "aws:TokenIssueTime": time } : {}) },
         });
+      expect(at(), `${id} 発行時刻のキーが無い`).toBe(true);
       expect(at("2026-01-02T03:04:04Z"), id).toBe(true);
       expect(at(CUTOFF), id).toBe(false);
     }
@@ -1002,6 +1099,21 @@ describe("poweruser の PassRole", () => {
   });
 });
 
+describe("評価器", () => {
+  it("実在しない日時は、別の日に補正せずに失敗する", () => {
+    const statement = {
+      Effect: "Deny",
+      Action: "*",
+      Resource: "*",
+      Condition: { DateLessThan: { "aws:TokenIssueTime": "2026-02-31T00:00:00Z" } },
+    };
+    const context = { "aws:TokenIssueTime": "2026-01-01T00:00:00Z" };
+    expect(() =>
+      matchingStatements([statement], { action: "a:b", resource: "*", context }),
+    ).toThrow("実在しない日時");
+  });
+});
+
 describe("文字数の上限", () => {
   // 名前・パス・aud はパラメーターで許す最長、チームは 16 文字を 50 個
   const long = (prefix: string, n: number) => prefix.padEnd(n, "x");
@@ -1046,6 +1158,61 @@ describe("文字数の上限", () => {
       const total = Object.values(inlinePolicies(r, id)).reduce((n, d) => n + size(d), 0);
       expect(total, id).toBeLessThanOrEqual(10240 * 0.9);
     }
+  });
+
+  // 通常時に配置できる入力なら、停止と失効も必ず載る（後から足して上限を超えると、緊急停止が失敗する）
+  it("すべての値が上限いっぱいでも、停止と失効まで載せて 10,240 に収まる", () => {
+    const account = "111122223333";
+    const partition = "aws-us-gov"; // 一番長いパーティション
+    const limit = Number(tpl.Parameters.PowerUserPassableEcsTaskRoleArns.MaxLength);
+    /** 5 件で MaxLength ちょうどになる一覧（パスで長さを合わせる）。 */
+    const fullList = (kind: string) => {
+      const each = Math.floor((limit - 4) / 5);
+      return Array.from({ length: 5 }, (_, i) => {
+        const n = i < 4 ? each : limit - 4 - each * 4;
+        const head = `arn:${partition}:iam::${account}:role/`;
+        return `${head}${"p".repeat(n - head.length - 65)}/${long(`${kind}-${i}-`, 64)}`;
+      }).join();
+    };
+    const MAX = {
+      ...LONG,
+      EmailIssuerHost: "h".repeat(253),
+      PowerUserPassableEcsTaskRoleArns: fullList("ecs"),
+      PowerUserPassableBedrockServiceRoleArns: fullList("bedrock"),
+    };
+    const run = (extra: Record<string, string> = {}) =>
+      renderTemplate(
+        tpl,
+        { ...BASE, ...MAX, ...extra },
+        { account, stackName: long("t", 128), partition },
+      );
+    // 本当に上限であること: インラインに入る値は、どれも 1 文字も伸ばせず、6 件目も足せない
+    for (const [name, value] of Object.entries(MAX)) {
+      if (/Teams$|Identities$|^RelayStop$|^EnablePowerUser$|^EmailStackExists$/.test(name))
+        continue;
+      expect(() => run({ [name]: `${value}x` }), name).toThrow(TemplateInputError);
+    }
+    const six = Array.from({ length: 6 }, (_, i) => `${IAM}:role/r${i}`).join();
+    for (const name of [
+      "PowerUserPassableEcsTaskRoleArns",
+      "PowerUserPassableBedrockServiceRoleArns",
+    ])
+      expect(() => run({ [name]: six }), name).toThrow(TemplateInputError);
+
+    const r = run();
+    const total = (id: string) =>
+      Object.values(inlinePolicies(r, id)).reduce((n, d) => n + size(d), 0);
+    expect(Object.keys(inlinePolicies(r, "PowerUserTeamRole")).sort()).toEqual([
+      "AwsbridgeDenies",
+      FLOOR_POLICY,
+      PASS_POLICY,
+      STOP_POLICY,
+      REVOKE_POLICY,
+    ]);
+    // 後で FAS の除外の 2 文（設計書 v7 3.4）に替えると増える分
+    const FAS_EXCEPTION = 404;
+    for (const id of ["RelayRole", "ReadOnlyTeamRole", "PowerUserTeamRole"])
+      expect(total(id) + FAS_EXCEPTION, id).toBeLessThanOrEqual(10240);
   });
 
   it("テンプレートは、S3 を使わずに渡せる 51,200 バイトに収まる", async () => {
@@ -1104,6 +1271,12 @@ describe("入力の検査", () => {
       rejects({ AllowedSourceIdentities: id });
     for (const t of ["2026-01-02", "2026-13-02T03:04:05Z", "2026-01-02T03:04:05+09:00"])
       rejects({ RevokeIssuedBefore: t });
+    for (const day of ["02-30", "02-31", "04-31", "06-31", "09-31", "11-31", "01-32", "00-10"])
+      rejects({ RevokeIssuedBefore: `2028-${day}T00:00:00Z` });
+    for (const year of ["2026", "2027", "2100", "1900"])
+      rejects({ RevokeIssuedBefore: `${year}-02-29T00:00:00Z` });
+    for (const date of ["2028-02-29", "2000-02-29", "2026-02-28", "2026-04-30", "2026-12-31"])
+      expect(() => render({ RevokeIssuedBefore: `${date}T23:59:59Z` }), date).not.toThrow();
     rejects({ RelayStop: "all" });
     rejects({ EnablePowerUser: "yes" });
   });

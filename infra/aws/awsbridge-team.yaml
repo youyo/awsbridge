@@ -86,17 +86,22 @@ Parameters:
   PowerUserPassableEcsTaskRoleArns:
     Type: String
     Default: ""
+    # At most 5 ARNs and 840 characters. These limits, with those of the other parameters, keep room in the 10,240
+    # characters of inline policies per role for the stop and revoke policies: a stack that can be deployed can always
+    # be stopped. Do not raise them without the unit test for the largest configuration.
+    MaxLength: 840
     Description: >-
       ARNs of the roles of this account that the power user role may pass to ECS tasks (iam:PassRole, only to
-      ecs-tasks.amazonaws.com), comma separated without spaces. Empty means not granted. Ignored unless EnablePowerUser is true.
-    AllowedPattern: "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64})*)?$"
+      ecs-tasks.amazonaws.com), comma separated without spaces, at most 5. Empty means not granted. Ignored unless EnablePowerUser is true.
+    AllowedPattern: "^(arn:aws[a-z-]{0,7}:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]{0,7}:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}){0,4})?$"
   PowerUserPassableBedrockServiceRoleArns:
     Type: String
     Default: ""
+    MaxLength: 840
     Description: >-
       ARNs of the roles of this account that the power user role may pass to Bedrock jobs (iam:PassRole, only to
       bedrock.amazonaws.com), in the same format. Empty means not granted. Ignored unless EnablePowerUser is true.
-    AllowedPattern: "^(arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]*:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64})*)?$"
+    AllowedPattern: "^(arn:aws[a-z-]{0,7}:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}(,arn:aws[a-z-]{0,7}:iam::[0-9]{12}:role/([A-Za-z0-9_+=.@-]+/)*[A-Za-z0-9_+=.@-]{1,64}){0,4})?$"
   RolePath:
     Type: String
     Default: awsbridge
@@ -143,6 +148,7 @@ Parameters:
   EmailIssuerHost:
     Type: String
     Default: ""
+    MaxLength: 253
     Description: IssuerHost of the email mode stack (its OIDC provider). Empty if there is none.
     AllowedPattern: "^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$"
   StackSetName:
@@ -164,7 +170,8 @@ Parameters:
     Description: >-
       Deny every session of every role in this stack issued before this UTC time (YYYY-MM-DDThh:mm:ssZ). Empty means none.
       It applies to all kinds, even when RelayStop selects one.
-    AllowedPattern: "^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z)?$"
+    # Real dates only: days per month, and February 29 in leap years.
+    AllowedPattern: "^(([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z)?$"
 
 Rules:
   PowerUserValues:
@@ -472,6 +479,8 @@ Resources:
                 - Fn::Join: ['","', [{ Ref: ReadOnlyAudience }, { Ref: PowerUserAudience }]]
                 - Ref: ReadOnlyAudience
       # RoleArns feeds both the Allow and the NotResource, so the two lists cannot differ.
+      # DenyOtherThanAssume: a resource policy in this account (e.g. a bucket that allows a group of roles) can grant
+      # access to this role without any Allow here. Only an explicit Deny stops that.
       # UNVERIFIED (U47, U37): that the aud key stays in the relay session. If it does not, the per-kind Deny always
       # applies and nothing can be assumed; the fallback is one relay role per kind.
       Policies:
@@ -493,6 +502,12 @@ Resources:
                       "Effect": "Deny",
                       "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
                       "NotResource": ["${RoleArns}"]
+                    },
+                    {
+                      "Sid": "DenyOtherThanAssume",
+                      "Effect": "Deny",
+                      "NotAction": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+                      "Resource": "*"
                     },
                     {
                       "Sid": "DenyReadonlyRoleForOtherAud",
@@ -1010,7 +1025,9 @@ Resources:
             Action: "*"
             Resource: "*"
 
-  # Revocation: one cutoff for every role of this stack.
+  # Revocation: one cutoff for every role of this stack. A request without aws:TokenIssueTime is denied too (DateLessThan
+  # alone would let it through). UNVERIFIED (U29, U35, U38): scoped credentials and downstream service calls should
+  # carry the key. Any that do not are denied for as long as RevokeIssuedBefore is set.
   RelayRevokePolicy:
     Type: AWS::IAM::RolePolicy
     Condition: Revoke
@@ -1029,6 +1046,13 @@ Resources:
               DateLessThan:
                 "aws:TokenIssueTime":
                   Ref: RevokeIssuedBefore
+          - Sid: DenyTokensWithoutIssueTime
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              "Null":
+                "aws:TokenIssueTime": "true"
 
   ReadOnlyTeamRevokePolicy:
     Type: AWS::IAM::RolePolicy
@@ -1048,6 +1072,13 @@ Resources:
               DateLessThan:
                 "aws:TokenIssueTime":
                   Ref: RevokeIssuedBefore
+          - Sid: DenyTokensWithoutIssueTime
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              "Null":
+                "aws:TokenIssueTime": "true"
 
   PowerUserTeamRevokePolicy:
     Type: AWS::IAM::RolePolicy
@@ -1067,6 +1098,13 @@ Resources:
               DateLessThan:
                 "aws:TokenIssueTime":
                   Ref: RevokeIssuedBefore
+          - Sid: DenyTokensWithoutIssueTime
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              "Null":
+                "aws:TokenIssueTime": "true"
 
 Outputs:
   RelayRoleArn:
