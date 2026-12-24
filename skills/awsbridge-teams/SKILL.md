@@ -83,7 +83,7 @@ aws cloudformation update-stack --stack-name <スタック名> \
 2. **email 方式の許可からも外す。** `/mcp` の Access のポリシーと、`AWSBRIDGE_ALLOWED_SUBJECTS`・`AWSBRIDGE_DEBUG_ALLOWED_SUBJECTS`（直したら、アカウントごとに `mise run deploy:aws`）。残っていると `/mcp` から入り続けられる。`*@example.com` のようなパターンは 1 人だけを外せないので、列挙に直すか Access 側で外す。
 3. ほかのチームにも入っていないか、全チームの一覧を確かめる。
 4. poweruser を使えた人なら、残した物（ジョブ、スケジュール、共有、ポリシーの書き換え）を CloudTrail で調べる（`SourceIdentity` が email）。
-5. すぐ止めたい疑いがあるときは「止める」へ。Worker への反映は通常は最長 5 分、Cloudflare の API が失敗し続けると最長 30 分。ポリシーを消すと、次の読み直しでチームの全員が止まる。発行済みの認証情報は最長 15 分残る。
+5. すぐ止めたい疑いがあるときは「止める」へ。Worker への反映は通常は最長 5 分、Cloudflare の API が失敗し続けると最長 30 分。ポリシーを消したときは、API が 404 を返せば次の読み直しでチームの全員が止まる想定（実物では未確認。別の形で失敗すれば最長 30 分残る）。発行済みの認証情報は最長 15 分残る。
 
 ## アカウントと用途の割り当てを変える
 
